@@ -1,0 +1,24 @@
+﻿# ---- secrets (never commit) ----
+ota_config.h
+arduino_secrets.h
+secrets.h
+
+# ---- Arduino / ESP32 build output ----
+build/
+.pio/
+.vscode/
+*.elf
+*.map
+*.bin
+*.hex
+*.d
+
+# ---- OS / editor cruft ----
+Thumbs.db
+desktop.ini
+.DS_Store
+*~
+*.tmp
+
+# ---- local backups ----
+*.bak
