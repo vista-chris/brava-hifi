@@ -8,6 +8,12 @@
 Priority = P0 (audible/wrong behaviour, fix now) · P1 (feature broken in normal use) · P2 (edge case / polish).
 Effort = S (< 1 h) · M (half day) · L (multi-day).
 
+> **Later reviews live in `VERIFICATION.md`.** This document covers the 2026‑10‑01 review and the
+> work that followed it. A second review (2026‑10‑13, twenty numbered items) was dispositioned
+> separately: see `VERIFICATION.md` for the item-by-item map, the build figures, and the two
+> points where the later review's *recommended* fix would have made things worse. The map for the
+> round documented here was archived as `VERIFICATION-2026-10-08.md`.
+
 ---
 
 ## Fix log — B2…B13 applied (B1 deliberately deferred)
@@ -78,7 +84,7 @@ with a string/char-literal-aware stripper and the surviving code compared —
 **2,729 code lines before and after, byte-identical**, and the rebuild produced the same
 binary (1,773,114 bytes / 70,072 bytes RAM), which comments cannot influence either way.
 Kept deliberately: the 61 `gainTable[]` step annotations, the `LATIN1_FOLD` range
-annotations, the 14-segment bit layout, Q8.23, hardware/I2C facts, the NEC 108 ms vs 80 ms
+annotations, the 14-segment bit layout, Q5.23, hardware/I2C facts, the NEC 108 ms vs 80 ms
 debounce rationale, the I2S reset settle time, cross-core/spinlock ownership, and the
 "never persist MODE_UPDATE" constraint. All 35 `// --- Section ---` banners are intact.
 
@@ -90,6 +96,22 @@ build still stands.
 
 > **Line numbers in this document refer to the reviewed (pre-fix) revision.** The file has
 > since been fixed and comment-trimmed, so they no longer match; use the function names.
+
+**Second comment trim (after the 2026‑10‑13 review).** The file had grown back to 1,336 comment
+lines (21.7% — 6,162 lines total), largely because that review's fixes came with their own
+explanations. It is now **441 comment lines (8.3% — 5,298 lines)**, a further −67%, with the
+load-bearing comments deliberately kept: all 47 `// --- Section ---` banners, all 61 `gainTable[]`
+step annotations, the 14-segment bit layout, the ADAU1401 0x34 strapping, Q5.23, the STB polarity,
+the NEC 108 ms debounce, the SPSC ring's single-consumer rule with its release/acquire pairing, the
+metadata spinlock/Core ownership notes, the rollback-mirror invariant, the `desiredMaster*`
+"every steady-state writer must record here" rule, the `ORDER MATTERS` note in
+`switchToUpdateMode()`, and the NVS-debounce/`flushSettings()` rule.
+
+Verified the same way as the first trim, and this time the tool is checked in:
+`tools/code_equal.py old.ino new.ino` strips comments (string-literal-aware) from both revisions
+and compares the surviving code — it reports **4,401 code lines on both sides, byte-identical**,
+so nothing but comments changed. The binary was rebuilt on both sides of the trim and hashed
+identically, which is the same conclusion from the other direction.
 
 **Found while trimming comments (not previously listed)**
 
@@ -257,6 +279,1043 @@ not exposed by the library, so it is not shown.
 
 Build after the batch: 1,776,562 bytes (90%) of 1,966,080, 70,232 bytes RAM, 0 errors.
 
+---
+
+## Internet radio (MODE_RADIO): added, then debugged
+
+**Current build:** `Sketch uses 1941010 bytes (98%) of 1966080` — **25,070 bytes of
+headroom**, against the ~190 KB quoted earlier in this document (that figure predates the
+radio; libmad plus the HTTP/ICY sources account for ~168 KB of it). `min_spiffs` is the
+largest 4 MB scheme that still keeps OTA, so further growth means either a smaller
+decoder or giving up OTA for `huge_app`.
+
+The feature's shape is right: radio is modelled as a **source** (like AUX), not as
+something running beside A2DP. Entering it ends the sink, hands the Bluetooth controller
+memory back with `a2dp_sink->end(true)` and brings WiFi up; leaving it does the reverse —
+the same pattern UPDATE mode uses, and the correct one on a single-radio ESP32. The
+decoder runs on the main loop task and writes into the **same** `ESP_I2S` instance the
+sink uses (`RadioI2SOutput`), so there is no I2S ownership handover, and the stream's
+sample rate goes through `updateSampleRate()`.
+
+### B16 — P0 · `RadioI2SOutput::ConsumeSample()` never refused a sample, which kept `loop()` inside the MP3 decoder (task-watchdog reboot) — fixed
+
+Evidence chain, read out of the libraries rather than guessed:
+
+| Step | Where |
+|---|---|
+| `AudioGeneratorMP3::loop()` decodes in `do { … } while (running && output->ConsumeSample(lastSample));` | `AudioGeneratorMP3.cpp:250`, `:285` |
+| Every other exit is a stall/EOF/error (`Input() == MAD_FLOW_STOP`, `GetOneSample() == false`, `MAD_ERROR_BUFLEN` ×3) | `AudioGeneratorMP3.cpp:240-242`, `:254-255`, `:258-267`, `:277-281` |
+| The library's own ESP32 output uses real backpressure | `AudioOutputI2S.cpp:261-266` (`return i2s_bytes_written;`) |
+| `I2SClass` inherits `Stream::_timeout = 1000 ms`, passed straight to the blocking `i2s_channel_write()` | `Stream.h:62`, `ESP_I2S.cpp:1336` |
+
+`ConsumeSample()` returned `true` unconditionally, so that `do/while` only ended when the
+stream itself failed. `flush()` → `i2s->write()` blocks, and therefore *paces* decoding to
+real time, so `updateRadio()` kept control for as long as data arrived: IR, the panel, the
+ICY metadata path and the radio state machine were all starved, and `esp_task_wdt_reset()`
+in `loop()` was never reached. The loop task is subscribed to the TWDT (10 s,
+`trigger_panic = true`), so the board panicked and rebooted after roughly 10 s of
+playback. Nothing in ESP8266Audio or ESP32-A2DP feeds the watchdog (checked: zero calls).
+
+**Fix:** flush *before* storing, then refuse that one sample:
+
+```cpp
+if (fill >= RADIO_OUT_FRAMES * 2) {
+  flush();       // still the blocking write that paces decoding to real time
+  return false;  // this sample was NOT consumed: hand control back to loop()
+}
+buf[fill++] = sample[0];
+buf[fill++] = sample[1];
+return true;
+```
+
+The decoder re-offers the refused sample at `AudioGeneratorMP3.cpp:245`, so nothing is
+lost or duplicated, and `loop()` now regains control every 256 frames (~5.8 ms at
+44.1 kHz) — about 170 times a second. Two consequences worth remembering:
+
+- If audio ever clicks, raise `RADIO_OUT_FRAMES` (256 → 512/1024): the yield now happens
+  once per block, and the 10 s watchdog budget leaves plenty of room.
+- Do **not** "fix" a short write with `i2s->setTimeout(0)`: the same `I2SClass` is written
+  by `A2DPOutputAdapter`, where a 0-byte write is exactly the B14 wedge.
+
+### B17 — P1 · A dead station URL was indistinguishable from "connecting" — fixed
+
+The BBC placeholder (`http://stream.live.vc.bbcmedia.co.uk/bbc_world_service`) now answers
+**HTTP 400**; it could never open, and the panel simply blinked `RAD` forever while the
+retry loop spun. It was replaced with France Info
+(`http://icecast.radiofrance.fr/franceinfo-midfi.mp3`), and all three entries were probed:
+`200` + `audio/mpeg` + `icy-br: 128`. Notes for future edits: only `http://` works
+(`AudioFileSourceICYStream` has no TLS, though it does follow `http://` redirects), and a
+station answering `200` with a non-MP3 content type would still fail later in libmad. A
+user-visible "station failed" indication after N failed opens is still worth adding.
+
+### B18 — P2 · A parked sample rate could re-clock the I2S after the stream set its own — fixed
+
+`sample_rate_callback()` parks a rate in `pendingSampleRate` while the A2DP sink is live,
+and `loop()` applies it as soon as nothing is streaming. Switching from Bluetooth to radio
+with such a request still parked applied the *old* rate after the MP3 stream had set its
+own clock, leaving the I2S clock wrong for the session. `startRadio()` now clears
+`pendingSampleRate`. (The WiFi connect takes seconds, so the window is small in practice —
+robustness, not a live bug.)
+
+### B19 — P1 · Boot completion was owned by the animation chain — fixed
+
+`finishBoot()` was reachable only from the sound-mode animation or from the `BOOT_MAX_MS`
+(9 s) fallback, and that fallback required `powerSeqState == POWER_SEQ_STARTING_RELAY`.
+`updateVolumeRamp()` promotes `powerSeqState` to `POWER_SEQ_ON` when a ramp completes, and
+a ramp can complete during the boot animation (a Bluetooth peer connecting, or MODE_SWITCH
+reaching `restoreSourceAudioPath()`). Two effects:
+
+1. Any key that aborted the boot scroll (MUTE, SOUND_MODE, CHANNEL_MODE, MODE_SWITCH, or
+   any volume key on AUX/RADIO) stopped the scroll chain without advancing `bootPhase`, and
+   the amplifier stayed in standby — total silence — until the 9 s fallback.
+2. If a ramp completed first, the fallback was disarmed with `bootPhase` still
+   `BOOT_PHASE_HELLO`, so `finishBoot()` never ran and the *next* completed scroll of any
+   kind (CONNECT, peer name, codec banner, metadata) replayed HELLO → source label → sound
+   mode → `finishBoot()` mid-session, with a spurious master mute and a second amp release.
+
+**Fix:** the fallback is keyed on `bootPhase != BOOT_PHASE_NONE` (a mid-boot ramp can no
+longer disarm it), and `handleIRCommands()` calls `finishBoot()` before handling the key,
+so a keypress during boot completes the sequence instead of stalling it.
+
+### B20 — P2 · The power-off `BYE` frame never cleared — fixed
+
+`showBye()` and `powerOffSystem()` both leave `uiState` at `DISP_STANDBY`, but
+`handleAllDisplays()` is gated on `DISP_IDLE` (or UPDATE mode), so `DISPLAY_OFF` →
+`handlePowerOffDisplay()` and its `OFF_DISPLAY_DURATION` (2 s) were unreachable: `BYE`
+stayed lit until the 10 s standby marquee replaced it, and `showOffDisplay` was never
+cleared. `loop()` now calls `handlePowerOffDisplay()` directly (self-throttled to
+`DISPLAY_REFRESH_INTERVAL`), and the standby marquee is suppressed while the BYE frame owns
+the panel.
+
+### B21 — P2 · The channel-mode 5 s deadline was not refreshed on the unmute path — fixed
+
+`adjustVolume()`'s muted branch (unmute + a volume key in channel mode) wrote the gain and
+the display but did not stamp `channelModeStart`; only the unmuted branch did. The ~2 s
+volume-unit animation suppressed the timeout while it ran, so channel mode exited the
+moment it ended instead of 5 s after the user's last adjustment.
+
+### B24 — P0 · Panic (`LoadProhibited`) when a station drops the connection — ESP8266Audio null dereference, fixed in the library copy
+
+**Reported from hardware:** station 1 played, showed its title, printed
+`MP3:ERROR_BUFLEN 0` twice and then died with
+`Guru Meditation Error: Core 1 panic'ed (LoadProhibited)`.
+
+**Diagnosed from the panic dump** with `xtensa-esp32-elf-addr2line` against the ELF of
+the flashed build:
+
+```
+PC 0x400e18d8: AudioFileSourceICYStream::readInternal(void*, unsigned long, bool)
+               at .../ESP8266Audio/src/AudioFileSourceICYStream.cpp:131
+A0 0x400e12e0: AudioFileSourceHTTPStream::readNonBlock(void*, unsigned long)
+               at .../ESP8266Audio/src/AudioFileSourceHTTPStream.cpp:71
+```
+
+`0x400e18d8` is the loop-exit target of the "wait for data" block, and the surrounding
+code is the virtual call `stream->available()` (`l32i a8, a6, 0` / `l32i a8, a8, 24` /
+`callx8 a8`) — i.e. a vtable load through `stream`.
+
+**Mechanism** (both sides read from source):
+
+- ESP32 core 3.3.12, `HTTPClient::getStreamPtr()` (`HTTPClient.cpp:907-914`) returns
+  **`nullptr`** as soon as `connected()` is false.
+- ESP8266Audio 2.4.1 stores that pointer and dereferences it without a check:
+  `AudioFileSourceICYStream.cpp:113-131` and `AudioFileSourceHTTPStream.cpp:98-116`
+  (`while ((stream->available() < (int)len) …)` and `size_t avail = stream->available();`).
+- So the first read after a station closes the socket faults. Station 1's endpoint is
+  exactly the kind that does: `ice1.somafm.com` answers `Connection: Close` and
+  load-balances between an **Icecast 2.4** and a **SHOUTcast 1.9.5** server (the latter
+  also changes whether `icy-metaint` is advertised, which is why the same URL can behave
+  differently between sessions). Nothing in the sketch is on this path.
+
+**Fix applied to the installed library** (both `readInternal()` implementations):
+
+```cpp
+if (stream == nullptr) {
+    cb.st(STATUS_DISCONNECTED, PSTR("Stream disconnected"));
+    http.end();
+    return 0;
+}
+```
+
+Returning 0 makes `AudioGeneratorMP3::Input()` return `MAD_FLOW_STOP`, so `loop()` returns
+false and the sketch's existing reconnect path reopens the station (~0.5 s) instead of
+panicking.
+
+**This is an upstream bug, not a stale local copy:** `AudioFileSourceICYStream.cpp` on
+`earlephilhower/ESP8266Audio` master (checked 2026-10-03) has the same missing check.
+Updating the library therefore **silently reverts this guard** — keep it (or carry a fork)
+whenever ESP8266Audio is updated.
+
+### Station list extended (42 entries) + panel identification (applied)
+
+`RADIO_STATIONS[]` grew from 3 entries to **42** and gained a `code` field (≤ 4
+characters, painted through `getSegment()`). The panel is four digits and cannot render a
+name, and the old station-change display (`'ST'` + `'1' + (radioStation % 9)`) was already
+wrong past nine stations, so:
+
+- `stationCodeSegments()` / `showStationCode()` render the current station's code, and
+  `radioChangeStation()` shows it through `showCommand()` (same 1.5 s hold as before).
+- `DISPLAY_RADIO` blinks **the station code** while WiFi and the stream come up, instead
+  of the generic `RAD`; `RAD` is still painted when radio mode is entered.
+- `radioFailCount` + `RADIO_FAIL_LIMIT` (3): a station that refuses to open now shows
+  `noSt` instead of blinking `RAD` forever. The counter resets on a station change, in
+  `startRadio()` and on reaching `RADIO_STREAMING`.
+
+**Every URL was verified** with a plain `http://` GET —
+`curl -A WinampMPEG/5.09 -sS -D - -o NUL <url>` → `200` + `Content-Type: audio/mpeg`.
+64 URLs were verified in total: 42 enabled, 17 in the commented spares block, and 5 that
+were removed from the table by request (see the end of this section). SomaFM's
+`bagel-128-mp3` is a 404 and was dropped. Two gotchas worth keeping:
+
+- **The user-agent matters.** SomaFM answers **403 to curl's own UA** on a GET while
+  answering 200 to `WinampMPEG/5.09` (and to the ESP32 HTTPClient UA), so a bare
+  `curl -I` reports a false failure for every SomaFM entry. HEAD also succeeds where GET
+  is refused, so a HEAD-only check proves nothing.
+- SomaFM's `ice1` is a cluster: it answers as Icecast 2.4 or as SHOUTcast 1.9.5 depending
+  on the node, with `Connection: Close`. That is the dropped socket behind B24 — now a
+  reconnect rather than a panic.
+
+Cost of the 39 added stations: +3,048 bytes of flash (1,941,062 → 1,944,110), leaving
+21,970 bytes (~21.5 KB) of headroom on `min_spiffs`.
+
+**Kenya (12 stations added, 2026-10-03).** `stream.zeno.fm`, `stream.radiojar.com` and
+the StreamGuys host behind Radio Africa / Royal Media / Mediamax were searched and every
+candidate was tested with the same GET. All twelve added entries answer `audio/mpeg`
+**and advertise `icy-metaint`** (`16000` on Zeno's `surfernetwork` edge, `4096`/`1024` on
+the StreamGuys host), so ICY titles work on them. Three findings worth keeping:
+
+- **Zeno.fm / RadioJar answer `302`** to a tokenised plain-http target
+  (`stream-282.surfernetwork.com/<id>?zt=…`, `n0a.radiojar.com/<id>?rj-tok=…`). The ICY
+  source sets `HTTPC_FORCE_FOLLOW_REDIRECTS`, so the *stable* `stream.zeno.fm/<id>` URL is
+  what is stored — never the token, which expires in ~60 s.
+- **Kenya's biggest stations are AAC / AAC+**, which libmad cannot decode: Citizen 106.7
+  (AAC 130k), Kiss 100 (AAC+ 63k), Radio Jambo (AAC+ 64k), Homeboyz 103.5 (AAC+ 64k),
+  Hot 96 (AAC+ 50k), Kameme FM / Milele FM (AAC 128k), Inooro FM (AAC 66k), plus Ramogi,
+  Musyi, Mulembe, Bahari (AAC+ 49k), Wimwaro, Chamgei, Mayian and East FM on the same
+  host. They are recorded as comments in the sketch so nobody re-tests them by hand.
+  Supporting them would mean `AudioGeneratorAAC` — AAC-LC only, while the 50-66 kbps
+  streams are almost certainly HE-AAC, which that decoder does not handle — and it would
+  consume a large part of the remaining 22 KB of flash.
+- Only four of the tested StreamGuys paths served MP3 at all (Classic 105 192k,
+  Capital FM 128k, X FM 128k, Radio Maisha 128k), and probing `-mp3`/`.mp3`/`_mp3` path
+  variants found no hidden MP3 feed for the AAC-only stations.
+
+**UK / US (8 stations added, 2026-10-03).** Eleven requested stations were resolved and
+tested; eight were added. Every added URL answers `audio/mpeg` with `icy-metaint`, and
+each identity was confirmed from the stream's own `icy-name`:
+
+| Requested | Added as | URL | `icy-name` |
+|---|---|---|---|
+| Capital (London) | `CAPL` | `http://media-ice.musicradio.com/CapitalMP3` | Capital London |
+| Capital Xtra | `CXT` | `http://media-the.musicradio.com/CapitalXTRALondonMP3` | Capital XTRA London |
+| Smooth Radio (London) | `SMTH` | `http://media-ice.musicradio.com/SmoothLondonMP3` | Smooth London |
+| Premier Christian Radio | `PREM` | `http://pcr.streamguys1.com/pcrnational-64k.mp3` | pcrnational-64k-mp3 |
+| Bloomberg 99.1 | `BLMB` | `http://playerservices.streamtheworld.com/api/livestream-redirect/WBBRDC.mp3` | WBBRDC |
+| Rainbow Radio | `RNBW` | `http://stream.zeno.fm/wv4tseqxk8quv` | Rainbow Radio 87.5 FM |
+| UTC Radio | `UTC` | `http://stream.zeno.fm/jwci6c8jb5qtv` | UTC RADIO ON LINE |
+| Hits Radio USA | `GHUS` | `http://stream.radiojar.com/6pz06e8nv4zuv` | (id only) |
+
+Three could not be added, all for the same reason — HTTPS + HLS/AAC only, with the legacy
+plain-http MP3 endpoints gone:
+
+- **BBC Radio 1Xtra** — `http://stream.live.vc.bbcmedia.co.uk/bbc_1xtra` answers `302` to
+  `https://www.bbc.co.uk`, and `bbcmedia.ic.llnwd.net` refuses the connection.
+- **Air1 / K216EM** — `maestro.emfcdn.com/stream_for/air1/airable/mp3` redirects to an
+  HTTPS `.m3u8`, the `aac` path to an HTTPS AAC+ 64k stream, and the legacy
+  `emf.streamguys1.com/air1_mp3` is a 404.
+- **On Top Radio** — could not be identified at all: absent from the community database,
+  and the directory pages load their player through JavaScript with no exposed URL.
+
+Bauer's UK "Hits Radio" network fails the same way (`stream-al.planetradio.co.uk/hits.mp3`
+→ 500, `stream-mz…` → 404); the added "Greatest Hits Radio USA" is an unrelated station
+with a similar name. The pattern is now conclusive: **every remaining gap is TLS / HLS /
+AAC, not URL hunting** — closing them needs a TLS-capable source plus an AAC decoder.
+
+**Five entries removed by request.** SomaFM's Underground 80s, Indie Pop Rocks, Left Coast
+70s, Metal Detector and Boot Liquor were added, verified, then removed from the table by
+the user; their streams still verify, so restoring one is a single line. This is also why
+the README's station numbering was realigned to 42 on 2026-10-03: it had been numbered
+against the 47-entry list, which no longer matched the panel's positions.
+
+### Radio switched to AAC-only (2026-10-03, applied)
+
+Decision: link **only the Helix AAC decoder**, drop libmad MP3, and keep OTA on
+`min_spiffs`. Measured with real trial links of this sketch (`esp32:esp32:esp32`):
+
+| Decoder(s) linked | Image | vs `min_spiffs` (1,966,080 B) |
+|---|---|---|
+| libmad MP3 only (the previous build) | 1,944,110 B (98%) | fits, 21,970 B spare |
+| libmad MP3 + Helix AAC | 2,032,474 B (103%) | 66,394 B over |
+| **Helix AAC only (shipped)** | **1,925,402 B (97%)** | **fits, 40,678 B spare** |
+| Helix MP3 (`AudioGeneratorMP3a`) + Helix AAC | 1,982,878 B (100%) | 16,798 B over |
+| ″ with `-flto` | — | link fails (the core ships precompiled archives) |
+| ″ with `-Oz` | 1,982,878 B | identical to `-Os`; the core's own flags win |
+
+Implied decoder costs: **libmad ≈ 106 KB**, **Helix MP3 ≈ 57 KB**, **Helix AAC (SBR + PS)
+≈ 88 KB** — so AAC-only is ~18 KB *smaller* than the old MP3-only build.
+
+**What changed in the sketch**
+
+- `AudioGeneratorMP3` → `AudioGeneratorAAC` (include, pointer type, constructor); the
+  decoder member is now `radioAac`. Nothing else in the radio path moved, because
+  `AudioGeneratorAAC::loop()` uses the same `ConsumeSample()` backpressure contract the
+  B16 fix depends on — it re-reads a refused sample from its own output buffer instead of
+  losing it.
+- `RADIO_STATIONS[]` replaced with 30 AAC / AAC+ entries (below); the MP3 list and its
+  spares were removed from the sketch and archived here.
+- Comments updated: decoder name, ~15 KB decoder heap instead of ~30 KB, buffer sizing.
+
+**Stations now in the firmware** (every one verified `200` + `audio/aac|aacp` or
+`Content-Type: audio/aac`, checked 2026-10-03):
+
+| # | Code | Station | Bitrate | URL |
+|---|---|---|---|---|
+| 1 | `CTZN` | Citizen 106.7 | AAC 130k | `http://radiocitizen-atunwadigital.streamguys1.com/radiocitizen` |
+| 2 | `KISS` | Kiss 100 | AAC+ 63k | `http://kiss100fm-atunwadigital.streamguys1.com/kiss100fm` |
+| 3 | `JAMB` | Radio Jambo | AAC+ 64k | `http://radiojambo-atunwadigital.streamguys1.com/radiojambo` |
+| 4 | `HYBZ` | Homeboyz 103.5 | AAC+ 64k | `http://homeboyzradio-atunwadigital.streamguys1.com/homeboyzradio` |
+| 5 | `HOT` | Hot 96 | AAC+ 50k | `http://hot96-atunwadigital.streamguys1.com/hot96` |
+| 6 | `KAME` | Kameme FM | AAC 128k | `http://kamemefm-atunwadigital.streamguys1.com/kamemefm` |
+| 7 | `MILE` | Milele FM | AAC 128k | `http://milelefm-atunwadigital.streamguys1.com/milelefm` |
+| 8 | `INOO` | Inooro FM | AAC 66k | `http://inoorofm-atunwadigital.streamguys1.com/inoorofm` |
+| 9 | `RAMO` | Ramogi FM | AAC 66k | `http://ramogifm-atunwadigital.streamguys1.com/ramogifm` |
+| 10 | `MUSY` | Musyi FM | AAC 66k | `http://musyifm-atunwadigital.streamguys1.com/musyifm` |
+| 11 | `MULE` | Mulembe FM | AAC 66k | `http://mulembefm-atunwadigital.streamguys1.com/mulembefm` |
+| 12 | `BAHA` | Bahari FM | AAC+ 49k | `http://baharifm-atunwadigital.streamguys1.com/baharifm` |
+| 13 | `WIMW` | Wimwaro FM | AAC 66k | `http://wimwarofm-atunwadigital.streamguys1.com/wimwarofm` |
+| 14 | `CHAM` | Chamgei FM | AAC 66k | `http://chamgeifm-atunwadigital.streamguys1.com/chamgeifm` |
+| 15 | `MAYI` | Mayian FM | AAC 128k | `http://mayianfm-atunwadigital.streamguys1.com/mayianfm` |
+| 16 | `EAST` | East FM | AAC 64k | `http://eastfm-atunwadigital.streamguys1.com/eastfm` |
+| 17 | `RPAR` | Radio Paradise | AAC 320k | `http://stream-uk1.radioparadise.com/aac-320` |
+| 18 | `RPRK` | Radio Paradise Rock Mix | AAC 320k | `http://stream.radioparadise.com/rock-320` |
+| 19 | `INFO` | France Info | AAC 192k | `http://icecast.radiofrance.fr/franceinfo-hifi.aac` |
+| 20 | `FINT` | France Inter | AAC 192k | `http://direct.franceinter.fr/live/franceinter-hifi.aac` |
+| 21 | `FCUL` | France Culture | AAC 192k | `http://icecast.radiofrance.fr/franceculture-hifi.aac` |
+| 22 | `FIP` | FIP | AAC 192k | `http://icecast.radiofrance.fr/fip-hifi.aac` |
+| 23 | `FJAZ` | FIP Jazz | AAC 192k | `http://icecast.radiofrance.fr/fipjazz-hifi.aac` |
+| 24 | `FROC` | FIP Rock | AAC 192k | `http://icecast.radiofrance.fr/fiprock-hifi.aac` |
+| 25 | `FMUS` | France Musique | AAC 192k | `http://icecast.radiofrance.fr/francemusique-hifi.aac` |
+| 26 | `LBC` | LBC News UK | AAC+ 48k | `http://media-ice.musicradio.com/LBCUK` |
+| 27 | `SMTH` | Smooth London | AAC+ 48k | `http://media-the.musicradio.com/SmoothLondon` |
+| 28 | `CXT` | Capital Xtra | AAC+ 48k | `http://media-the.musicradio.com/CapitalXTRALondon` |
+| 29 | `RMF` | RMF FM (Poland) | AAC+ 48k | `http://195.150.20.9/RMFFM48` |
+| 30 | `RRA` | Radio Romania Actualitati | AAC+ 128k | `http://89.238.227.6:8006/;` |
+
+Verified AAC spares, commented in the sketch: Caracol Radio (CO, AAC+ 32k), Kossuth
+Rádió (HU, AAC+ 96k), Czech Country Radio (AAC), Europa FM (RO, AAC+ 64k), Radio Record
+Russian Mix (AAC+).
+
+**Things to know**
+
+- **AAC-LC and HE-AAC (SBR) both decode.** `libhelix-aac` ships the whole SBR family, and
+  the generator takes `fi.sampRateOut`, so an AAC+ stream plays at the upsampled rate
+  instead of half-rate.
+- **MP3 no longer plays at all.** An MP3 URL in the table behaves like a dead station —
+  `noSt` after `RADIO_FAIL_LIMIT` failed opens. Reverting means libmad back, i.e.
+  `huge_app` (no OTA) or a 16 MB module (`app3M_fat9M_16MB`).
+- **BBC 1Xtra and Air1 remain impossible**: HTTPS + HLS, not a codec problem.
+- **The UK Global stations lost bitrate** where they survive at all: their AAC feeds are
+  48 kbps (Smooth London, Capital Xtra) against the 128 kbps MP3 they had. Capital London
+  has no plain-http AAC path at all, so it is gone from the list.
+- **RAM is not the constraint**: the Helix decoder allocates ~10-20 KB on the first frame
+  plus the generator's 1.6 KB + 4 KB buffers, against a ~90 KB largest free block.
+
+**Archived: the previous 42-station MP3 table.** Names, codes and URLs are kept here so
+the switch can be reverted by restoring the libmad build and pasting these back:
+
+| Code | Station | URL |
+|---|---|---|
+| `GROV` | Groove Salad | `http://ice1.somafm.com/groovesalad-128-mp3` |
+| `INFO` | France Info | `http://icecast.radiofrance.fr/franceinfo-midfi.mp3` |
+| `KEXP` | KEXP | `http://kexp.streamguys1.com/kexp128.mp3` |
+| `RPAR` | Radio Paradise | `http://stream.radioparadise.com/mp3-128` |
+| `FIP` | FIP | `http://icecast.radiofrance.fr/fip-midfi.mp3` |
+| `FJAZ` | FIP Jazz | `http://icecast.radiofrance.fr/fipjazz-midfi.mp3` |
+| `FROC` | FIP Rock | `http://icecast.radiofrance.fr/fiprock-midfi.mp3` |
+| `DRON` | Drone Zone | `http://ice1.somafm.com/dronezone-128-mp3` |
+| `LUSH` | Lush | `http://ice1.somafm.com/lush-128-mp3` |
+| `DEEP` | Deep Space One | `http://ice1.somafm.com/deepspaceone-128-mp3` |
+| `SPY` | Secret Agent | `http://ice1.somafm.com/secretagent-128-mp3` |
+| `ILLI` | Illinois Street Lounge | `http://ice1.somafm.com/illstreet-128-mp3` |
+| `BEAT` | Beat Blender | `http://ice1.somafm.com/beatblender-128-mp3` |
+| `CLIQ` | Cliqhop IDM | `http://ice1.somafm.com/cliqhop-128-mp3` |
+| `TRIP` | The Trip | `http://ice1.somafm.com/thetrip-128-mp3` |
+| `SOUL` | Seven Inch Soul | `http://ice1.somafm.com/7soul-128-mp3` |
+| `REGG` | Heavyweight Reggae | `http://ice1.somafm.com/reggae-128-mp3` |
+| `SONI` | Sonic Universe | `http://ice1.somafm.com/sonicuniverse-128-mp3` |
+| `FMUS` | France Musique | `http://icecast.radiofrance.fr/francemusique-midfi.mp3` |
+| `NPO4` | NPO Radio 4 | `http://icecast.omroep.nl/radio4-bb-mp3` |
+| `FINT` | France Inter | `http://icecast.radiofrance.fr/franceinter-midfi.mp3` |
+| `MOUV` | Mouv' | `http://icecast.radiofrance.fr/mouv-midfi.mp3` |
+| `KBC` | KBC Radio Taifa | `http://stream.zeno.fm/ud2u96xst5quv` |
+| `NATN` | Nation FM | `http://stream.radiojar.com/3by7s8eg65quv` |
+| `CLAS` | Classic 105 | `http://classic105-atunwadigital.streamguys1.com/classic105` |
+| `CAPT` | Capital FM | `http://capitalfm-atunwadigital.streamguys1.com/capitalfm` |
+| `XFM` | X FM | `http://xfm-atunwadigital.streamguys1.com/xfm` |
+| `MAIS` | Radio Maisha | `http://radiomaisha-atunwadigital.streamguys1.com/radiomaisha` |
+| `GHET` | Ghetto Radio | `http://stream.zeno.fm/cs4q33arb2zuv` |
+| `JUJA` | Juja FM | `http://stream.zeno.fm/5w8y7wcf9x8uv` |
+| `KAYA` | Radio Kaya | `http://usa9-vn.mixstream.net:8084/;` |
+| `WAUM` | Radio Waumini | `http://stream.zeno.fm/gvk894g072quv` |
+| `HEVN` | Heaven FM | `http://stream.zeno.fm/eequgfw72hhvv` |
+| `RASS` | Rasstyle Kenya | `http://stream.zeno.fm/gf58b0pt5x8uv` |
+| `CAPL` | Capital London | `http://media-ice.musicradio.com/CapitalMP3` |
+| `CXT` | Capital Xtra | `http://media-the.musicradio.com/CapitalXTRALondonMP3` |
+| `SMTH` | Smooth London | `http://media-ice.musicradio.com/SmoothLondonMP3` |
+| `PREM` | Premier Christian Radio | `http://pcr.streamguys1.com/pcrnational-64k.mp3` |
+| `BLMB` | Bloomberg 99.1 | `http://playerservices.streamtheworld.com/api/livestream-redirect/WBBRDC.mp3` |
+| `RNBW` | Rainbow Radio | `http://stream.zeno.fm/wv4tseqxk8quv` |
+| `UTC` | UTC Radio | `http://stream.zeno.fm/jwci6c8jb5qtv` |
+| `GHUS` | Greatest Hits Radio USA | `http://stream.radiojar.com/6pz06e8nv4zuv` |
+
+Plus the 17 MP3 spares that were commented in the sketch (verified `200` +
+`audio/mpeg`, all still live): FIP Groove `http://icecast.radiofrance.fr/fipgroove-midfi.mp3`,
+FIP Monde `…/fipworld-midfi.mp3`, FIP Reggae `…/fipreggae-midfi.mp3`, France Culture
+`…/franceculture-midfi.mp3`, NPO Radio 1/2/5 `http://icecast.omroep.nl/radio{1,2,5}-bb-mp3`,
+NPO 3FM `…/3fm-bb-mp3`, Suburbs of Goa `http://ice1.somafm.com/suburbsofgoa-128-mp3`,
+Synphaera `…/synphaera-128-mp3`, ThistleRadio `…/thistle-128-mp3`, Vaporwaves
+`…/vaporwaves-128-mp3`, Fluid `…/fluid-128-mp3`, Folk Forward `…/folkfwd-128-mp3`, Covers
+`…/covers-128-mp3`, PopTron `…/poptron-128-mp3`, DEF CON Radio `…/defcon-128-mp3`.
+
+> **Status of B26/B27: applied, then reverted by request (2026-10-03).** The sequence was
+> B25 (decoder before buffer, 16 KB buffer) → B26 (8 KB buffer, `nothrow` guards, 24 KB
+> headroom gate, periodic heap log) → B27 (reserve the decoder's ~83 KB block before WiFi
+> starts and hand it to `AudioGeneratorAAC(block, size)`). The user asked to go back to the
+> B25 shape — the build in which audio was heard — so B26's behavioural changes and all of
+> B27 are **not** in the firmware now: the connect path is source → decoder → 16 KB buffer
+> with the plain (non-preallocated) constructor and the `ESP.getMaxAllocHeap()` guard. The
+> `nothrow` + nullptr checks were **kept**, because they only convert a failed allocation
+> into a failed station instead of an `abort()`/reboot. The analysis below is retained
+> because it documents *why* the AAC decoder is marginal on this board: B27's root cause
+> (the `MALLOC_CAP_INTERNAL` metric trap and the ~83 KB contiguous requirement) is still
+> the reason the radio is unstable, and it is what a PSRAM module or an SBR-less build
+> would fix.
+
+### B39 — Radio "now playing" never appeared: repeats were mistaken for changes (2026-10-04)
+
+Reported: while a station plays, the panel shows no metadata.
+
+Cause, and it is the second half of B29 item 3: an ICY stream re-sends the **same**
+`StreamTitle` every `icy-metaint` bytes — once or twice a second — so "metadata arrived" is
+not the same as "the track changed". B29 stopped metadata from waking the panel (to fix "the
+display stays on in radio"), and the scroll is additionally gated on `!isSleeping`, so with
+the panel asleep 5 s after the last key press every radio title was copied into the buffer and
+then dropped. The two reports were two halves of one confusion.
+
+Fix — the panel now acts only on a real change:
+
+- the incoming title is compared with the last one acted on, and identical repeats do nothing
+  at all (no wake, no repaint, no log);
+- a **changed** title wakes the panel for both sources and scrolls 2 s later, so radio gets a
+  "now playing" banner on every track change, exactly like Bluetooth;
+- radio wakes are rate-limited to one per `RADIO_METADATA_WAKE_MIN_MS` (20 s), because some
+  stations cycle two or three strings, which would otherwise keep the panel lit just as the
+  raw repeats did;
+- between changes the panel still sleeps (`DISPLAY_SLEEP_TIMEOUT` after the last activity), and
+  `checkDisplaySleep()` bails out while a scroll owns the panel, so a long title cannot be cut
+  off mid-scroll.
+
+### B38 — The panel showed "0dB" at full volume after the +3 dB change (2026-10-04)
+
+`prepareVolumeUnitSegments()` derived its dB label as `volIndex - MAX_VOLUME`, i.e. it assumed
+the taper ended at unity. That was true until the table moved to +3 dB at the top (B37), after
+which full volume still read "0dB" — and every other step was labelled 3 dB lower than it now
+plays.
+
+The label is now `volIndex - GAIN_UNITY_STEP` (57), the same constant the gain table's comment
+names, so the panel and the table cannot drift apart again. Positive values render with a real
+"+" glyph (`SEG_PLUS` = middle bar + middle stem) — without it "+3dB" would have been drawn as
+"-3dB", which is worse than showing nothing at all.
+
+The scale now reads: step 0 mute (labelled as the bottom of the taper), step 57 "0dB", step 60
+"+3dB".
+
+### B37 — Gain table moved to +3 dB at maximum (2026-10-04)
+
+Requested: "+3 dB headroom, i.e. max volume will be up to +3 dB".
+
+The taper was `gain(n) = 10^((n - 60) / 20)` — 61 steps of 1 dB, mute at step 0, unity at the
+top of the range. It is now `10^((n - 57) / 20)`: step 57 is unity and steps 58-60 are
++1/+2/+3 dB, so the largest gain the DSP can be asked for is +3 dB (1.412538, i.e. Q5.23
+11,849,228 — comfortably inside the 5.23 format's ±16 range). `floatToFixedPoint()` scales
+without clamping, so nothing else needed changing.
+
+Two consequences, both inherent to keeping 61 steps of 1 dB:
+
+- **Every step is 3 dB louder than before at the same volume number**, so a stored volume of
+  40 arrives 3 dB up; the taper shape is unchanged.
+- **The channel trims are read from this same table**, so they also gain 3 dB at a given
+  step: master at +3 dB *plus* a trim at +3 dB is up to +6 dB through the DSP. That is the
+  headroom that was asked for, but it is the point where a hot source can clip — capping the
+  trims at unity would be a separate change if it turns out to matter.
+
+### B36 — Amplifier STB is now driven HIGH instead of floated (2026-10-04)
+
+`setAmpStandby(false)` used to release the amplifier by switching the STB pin back to an
+input and relying on the board's pull-up:
+
+```cpp
+pinMode(AMP_STANDBY_PIN, INPUT);  // high-Z: external pull-up = normal operation
+```
+
+The reasoning was that "unconnected = normal" is what the amplifier datasheet guarantees, and
+that the board might pull STB to a rail other than 3.3 V. In practice a floating STB is not
+deterministic — it can sit in the undefined region, holding the amplifier muted or letting it
+oscillate — so both levels are now driven explicitly:
+
+```cpp
+pinMode(AMP_STANDBY_PIN, OUTPUT);
+digitalWrite(AMP_STANDBY_PIN, standby ? LOW : HIGH);
+```
+
+The old caveat still applies in reverse and is worth remembering if the amplifier ever
+misbehaves: the LOW drive already assumed a 3.3 V-referenced STB, and the HIGH drive makes
+that assumption load-bearing rather than incidental. Boot still calls `setAmpStandby(true)`
+first, so the amplifier is driven muted from the first instruction and only released once the
+boot chain hands over.
+
+### B35 — Review of 2026-10-04, items 1-10: what was done, what was deferred
+
+**Implemented now**
+
+- **#5 Radio failure reasons.** `RadioFailReason` (wifi / station / decoder / memory / stall)
+  is recorded at every failure site, named in the log, and rendered on the panel once
+  `RADIO_FAIL_LIMIT` is reached: `noFI`, `noSt`, `AAC `, `MEM `, `STAL` instead of one
+  catch-all `noSt`. That distinction matters here because the two likeliest causes on this
+  board — a dead station and an exhausted heap — were previously indistinguishable.
+- **#7 DSP apply is atomic.** `applySoundModeToDspChecked()` verifies every write, aborts on
+  the first refusal and reports it, so a mid-sequence I2C drop can no longer leave the mux of
+  one mode with the trims of another. `restoreDSPState()` now writes routing and trims first
+  and the master volume **last**, so the gain that unmutes the path is only written once the
+  mode is actually in place.
+- **#9 Serial `info` page.** Extended to build date/time and sketch/flash usage, config
+  version, chip model/revision/cores/CPU MHz/flash size/uptime, heap (`free`, `minFree` and —
+  the number that actually matters — `largest8bit`), source state, Bluetooth (connected or
+  not, name, codec, rate, peer), radio and DSP lines.
+- **#10 Config versioning.** `PREF_CONFIG_VERSION` + `CURRENT_CONFIG_VERSION`, checked by
+  `ensureSettingsVersion()` after `loadSettings()`: a mismatch is logged, a fresh NVS is
+  called out, and the version is stamped back. `CURRENT_CONFIG_VERSION` starts at 1 because
+  this is the first layout that records itself; the migration hook is where a future bump
+  goes.
+- **#4 Log levels.** `LOG_LEVEL` (0 silent / 1 faults / 2 state changes / 3 chatty) with
+  `LOG_ERROR`/`LOG_INFO`/`LOG_DEBUG`, replacing the unconditional `Serial` calls on the
+  noisiest routine paths: radio streaming and browsing, radio info, metadata titles, display
+  sleep/wake. Faults and one-shot diagnostics deliberately stay on plain `Serial`.
+  `DBG_PRINT`/`DEBUG_SERIAL` remain as the ad-hoc tier; folding them into `LOG_DEBUG` is a
+  mechanical follow-up.
+
+**Deferred, with reasons**
+
+- **#1 PCM ring buffer between the A2DP callback and I2S.** Agreed in principle and agreed it
+  is Phase 2. `A2DPOutputAdapter::write()` currently reports `len` even when the I2S write was
+  short — a deliberate choice, because a short return can wedge the Bluetooth library — so
+  samples are dropped rather than the stack stalling; the counter (`I2S: %lu short write(s)`)
+  makes it visible. A ring buffer would decouple the two rates and cut drops, but it is a
+  real architectural change to the audio path and deserves its own round.
+- **#2 I2S recovery as a state machine.** The 200 ms settle is real, but it only runs while
+  I2S is *already* broken (no audio) and at most every `RETRY_INTERVAL`, so nothing audible
+  is lost to it. Worth doing when the audio path is next opened up (it pairs naturally with
+  #1).
+- **#3 Dirty-category settings writes.** Not urgent and the wear argument is weaker than it
+  looks: saves are debounced 2 s and NVS is wear-levelled across the partition. Kept on the
+  list as a cleanliness item.
+- **#6 Watchdog strategy.** Already the design: the WDT is the last-resort net, not the
+  mechanism that makes blocking safe. The long operations remove it explicitly —
+  `radioConnectStation()` deletes and re-arms it around the HTTP open, `ArduinoOTA.onStart()`
+  removes it for the transfer — and the open is now bounded by the 2.5 s library connect
+  timeout (B28/B29) instead of relying on the WDT to fire.
+- **#8 Base + trim sound modes.** `PRESET_TRIM_USER` already gives the base+trim behaviour for
+  the four channel trims (`{MODE_MOVIE, …, 60, 60, 60, 50}` only overrides where the preset is
+  not `USER`). Whether a preset trims *relative to* the user's value or *replaces* it is a
+  product decision the owner previously asked to leave alone; it needs a decision before code.
+
+### B34 — Entering radio never showed "RADIO" (2026-10-04) — fixed
+
+Reported: switching the source to RADIO gave a blank panel and then the station code.
+
+**Cause:** `restoreSourceAudioPath(MODE_RADIO)` painted the 4-character `RADIO_SHORT`
+("RAD ") **once** with `updateDisplay()`, and `handleAllDisplays()` then repainted its own
+content for that state — `DISPLAY_RADIO`, the connecting blink, whose off phase is blank — on
+the very next `DISPLAY_REFRESH_INTERVAL`, i.e. 100 ms later. The name was therefore on screen
+for at most one refresh, which reads exactly as "blank, then the station code". AUX does not
+suffer from this because it holds its name for `AUX_DISPLAY_DURATION` (2 s) through the
+dedicated `handleAUXDisplay()` timer path.
+
+**Fix:** the radio branch now scrolls the full word with the same `BOOT_RADIO` segment array
+the boot chain uses (`startScrollText(BOOT_RADIO, FRAMES(BOOT_RADIO), SCROLL_DELAY_FAST)`), so
+the ticker owns the panel for ~1.8 s and then hands it to the code blink while the stream
+opens, and to the volume display once audio flows. `RADIO_SHORT` had no other user and was
+removed. Leaving UPDATE mode into radio goes through the same path, so that case is fixed
+too.
+
+### B33 — Three refinements from a review (2026-10-04)
+
+**1. The Radio → Bluetooth restart is now optional, and documented honestly.**
+`radioBtMemFreed` really does make *any* later switch into Bluetooth restart the board — a
+reboot is the only way to get the controller memory back, and the path through AUX does not
+avoid it, it only delays it. That is now stated that way in the README rather than as
+"only Radio → Bluetooth reboots". A `RADIO_RELEASE_BT_MEMORY` switch (default 1 = today's
+behaviour) lets the memory be kept instead: `a2dp_sink->end(false)` and `radioBtMemFreed`
+stays false, so no mode change ever restarts — at the cost of the decoder's ~83 KB no longer
+fitting, which shows up as `noSt` rather than a crash because of the existing allocation
+guards.
+
+**2. `millis() - 4500` replaced by shared constants.**
+Both sides of that trick now derive from one value:
+
+```cpp
+#define RADIO_REOPEN_DELAY_MS 5000
+#define RADIO_REOPEN_FAST_TRACK_MS (RADIO_REOPEN_DELAY_MS - 500)
+```
+
+used by the `RADIO_CONNECTING` timeout and by the decoder-stopped fast-track, so changing the
+reopen delay cannot leave the fast-track pointing past it. (The second copy of the literal
+disappeared when `radioChangeStation()` became the browse path.)
+
+**3. `checkI2CConnection()` cannot detect a blanked DSP — reverted, deliberately.**
+The check is an address ACK: it proves the ADAU1401 is alive, not that its parameter RAM
+survived a brownout, and this driver is write-only (no `requestFrom` anywhere), so there is no
+register to read back and compare.
+
+A `serviceDspRefresh()` that re-pushed the whole DSP state every 60 s was implemented and then
+**removed at the owner's request: re-writing the mux/gain parameters audibly clicks on this
+hardware**. Nothing periodic touches the DSP now. The state is re-pushed only when it is
+genuinely lost — after a real bus failure (`recoverI2C()` → `restoreDSPState()`), at boot, and
+on an explicit source/sound-mode change. The remaining gap is therefore unchanged and
+documented in the README: if a brownout clears the ADAU1401 while its I2C keeps answering, the
+panel and the health checks will both look healthy. Closing it properly needs a readable
+register exported by the SigmaStudio design (a verification, not a blind re-write); the
+`dsp:` line of the serial `info` command still reports `i2c`/`i2s` state and retry counters.
+
+### B32 — Three usability features (2026-10-04)
+
+**1. Radio stream info banner (`showRadioInfo()`).** The radio counterpart of
+`showCodecInfo()`: it scrolls `<code> <codec/bitrate> <live sample rate>`, e.g.
+`CAPL AAC+ 48K 44.1K`, through the same banner machinery (`codecInfoSegments` →
+`startScrollText`). Codec and bitrate come from a new `info` field on every `RadioStation`
+entry (the measured values from the README table); the sample rate is read live from
+`currentSampleRate`, so an AAC+ station shows its SBR-doubled rate. It fires once when a
+station reaches `RADIO_STREAMING` — mirroring the Bluetooth codec readout on connect — and on
+demand with PLAY/PAUSE in radio mode, which previously did nothing. `DisplayState::
+codecInfoSegments` grew 16 → 32 entries to fit the longer text.
+
+**2. Serial `info` now reports the radio state.** A second line:
+
+```
+radio: streaming stn=20/28 Z100 AAC+ 48K fails=0 rate=48000 wifi=3 rssi=-52 ip=192.168.1.179
+```
+
+state name, station index/total, code, codec/bitrate, consecutive open failures, the rate the
+decoder settled on, WiFi status, RSSI and IP. That answers "why is this station silent"
+without a logic analyser: `noFi` is a dead link, a climbing `fails=` a station that refuses to
+open, and `rate=` what was actually negotiated.
+
+**3. Station browse (hold NEXT/PREV).** `radioChangeStation()` no longer opens anything: it
+arms a browse (`radioScanActive`) and steps the code. While browsing, `updateRadio()` only
+feeds the still-playing stream and waits for the key to go quiet for `RADIO_SCAN_SETTLE_MS`
+(700 ms), then opens the station under the code. Holding NEXT/PREV therefore walks all 28
+entries at roughly nine codes per second with **no** HTTP opens and no ~83 KB decoder
+allocations — the expensive part of a station change — and the current station keeps playing
+while you look. A single tap behaves as before, just ~0.7 s later. The flag is cleared in
+`stopRadio()`.
+
+Flash is now at 98% of `min_spiffs` (1,928,134 B, 37,946 B spare), so the next feature of any
+size needs either a bigger partition or OTA dropped.
+
+### B31 — Two defects from an external review (2026-10-04) — both fixed
+
+**1. Unchecked `AudioFileSourceBuffer` allocation (robustness, not a live crash).**
+`radioConnectStationBlocking()` created the stream buffer with `new (std::nothrow)` and
+handed it straight to `radioAac->begin(radioBuf, &radioOut)`. Verified: the installed
+ESP8266Audio **2.4.1 does** reject a null source (`AudioGeneratorAAC.cpp:200`,
+`if (!source) return false;`), so this could not dereference null today — but the failure
+would have been reported as "decoder start failed", hiding the real cause, and it depended
+on a library internal that a future version could drop (after that check comes
+`file = source; file->isOpen()`, an immediate null dereference). Now checked explicitly:
+
+```cpp
+if (radioBuf == nullptr) {
+  Serial.println(F("Radio: could not allocate the stream buffer"));
+  radioFailCount++;
+  radioCloseStream();
+  return;
+}
+```
+
+Worth knowing for the next person: a failed **ring** allocation inside
+`AudioFileSourceBuffer` does *not* produce a nullptr — that constructor logs "Unable to
+allocate AudioFileSourceBuffer::buffer[]" and degrades to unbuffered pass-through, so the
+station still plays. `nullptr` only happens if `operator new` itself fails.
+
+**2. Divide-by-zero in the OTA progress callback — reachable.**
+`ArduinoOTA.onProgress()` computed `progress * 100 / total` with no guard. On this core the
+callback really can arrive with `total == 0`: `ArduinoOTA.cpp:365` calls
+`_progress_callback(0, _size)` when the transfer starts, and `_size` is only filled in from
+the `Content-Length` header, so an early call passes 0. An integer division by zero on the
+ESP32 is a panic — i.e. a reset at the start of an OTA update. Guarded, with a 64-bit cast
+so `progress * 100` cannot overflow on a large image either:
+
+```cpp
+if (total == 0) {
+  return;
+}
+uint8_t pct = (uint8_t)((uint64_t)progress * 100 / total);
+```
+
+Swept the sketch for other variable divisors: none unguarded (`FRAMES(x)` and
+`NUM_RADIO_STATIONS` are `sizeof` ratios, the fade-out divides by the constant
+`FADE_OUT_STEPS`); the only other division on the hot path is inside the library
+(`fi.outputSamps / lastChannels`), where `lastChannels` is always 1 or 2.
+
+### B30 — Station check 2026-10-04: nine added, six groups rejected (with reasons)
+
+Method: fetch each candidate with a player user-agent and `Icy-MetaData: 1`, parse the first
+frames (ADTS profile, core sample rate, frame length → bitrate) and read the server's own
+`icy-name` to prove the stream really is the station asked for. The identity check matters
+for iHeart, where streams are addressed by a numeric id and a wrong id would silently add a
+different station.
+
+**Added — all plain `http://`, all ADTS AAC, all 47-48 kbps HE-AAC:**
+
+| Station | URL | `icy-name` seen |
+|---|---|---|
+| Z100 (WHTZ) | `http://stream.revma.ihrhls.com/zc1469` | z100 |
+| KIIS-FM 102.7 | `http://stream.revma.ihrhls.com/zc185` | 102.7 KIIS-FM Los Angeles |
+| 104.3 MYfm (KBIG) | `http://stream.revma.ihrhls.com/zc173` | KBIG-FM ZC Main |
+| 106.7 Lite FM (WLTW) | `http://stream.revma.ihrhls.com/zc1477` | 106.7 Lite fm |
+| KFI AM 640 | `http://stream.revma.ihrhls.com/zc177` | KFI |
+| Capital London | `http://media-ice.musicradio.com/Capital` | Capital London |
+| Heart London | `http://media-ice.musicradio.com/HeartLondon` | Heart London |
+| Classic FM | `http://media-ice.musicradio.com/ClassicFM` | Classic FM |
+| Radio X London | `http://media-ice.musicradio.com/RadioXLondon` | Radio X London |
+
+iHeart serves **AAC on the bare path** and MP3 at the same id with `.mp3` appended, so the
+usable form is `/zc<id>`; `<id>` is the `stationId` column of the iHeart station dataset
+(1469 Z100, 185 KIIS-FM, 173 KBIG, 1477 WLTW, 177 KFI — the first two were confirmed
+independently by the streams themselves). `RadioX` on its own is a 404; the London mount is
+the one that exists.
+
+**Rejected:**
+
+| Station | Evidence |
+|---|---|
+| BBC Radio 1 / 2 / 4 / BBC London | `stream.live.vc.bbcmedia.co.uk/...` → 302 to `https://www.bbc.co.uk/`; the real feeds are HLS |
+| KISS London, Magic 105.4 | Bauer: `stream-mz`/`stream-al.planetradio.co.uk` mounts 404/500, sharp-stream edge 404 |
+| Rinse FM | `http://rinse.fm/stream` → 308 to HTTPS |
+| WFAN, 1010 WINS / WINS-FM | Audacy: `live.amperwave.net/direct/audacy-…-imc` returns 503/404 — direct streams withdrawn |
+| Capital XTRA | already in the table as `CXT` |
+| NRG Radio Kenya | no plain-HTTP mount found: Atunwa StreamGuys name variants all 404, `*.radioca.st` names do not resolve, and the directory sites resolve the stream in JavaScript behind a login |
+
+Everything rejected fails for one of two structural reasons that no codec change fixes:
+**TLS** (`AudioFileSourceICYStream` speaks plain http only) or **HLS** (needs a demuxer).
+The firmware now carries 28 stations.
+
+### B29 — Five reported UI/robustness defects (2026-10-03) — all fixed
+
+**1. The panel lit "NOFI" instead of "noFI".**
+`NO_WIFI_SEGS` was built from `SEG_N`/`SEG_O`, which are capital glyphs, and
+`SEG_F_CUST`/`SEG_I_CUST` are a capital F and a serif capital I — so the label rendered in
+caps. Added lowercase `SEG_n`/`SEG_o` in the same lower-half style as the existing
+`SEG_h`/`SEG_b`/`SEG_d`; the label is now `{SEG_n, SEG_o, SEG_F_CUST, SEG_I_CUST}` = "noFI".
+`NO_STATION_SEGS` was changed identically ("NOST" → "noSt") so the two status labels match —
+trivial to revert if only noFI was wanted.
+
+**2. A WiFi drop in radio reset the board instead of showing noFI.**
+Two causes, both fixed:
+- `updateRadio()` fed the decoder regardless of the link. When the AP vanished the read
+  failed, the decoder stopped, and the state machine fell into a reconnect loop. It now
+  tests `WiFi.status()` **before** touching the decoder: the stream is closed, the state
+  becomes `RADIO_WIFI_FAILED` (rendered as noFI by `handleAllDisplays()`) and it only
+  retries every `RADIO_RETRY_MS`.
+- `radioWifiBegin()` ran on every retry and power-cycled the radio
+  (`WiFi.mode(WIFI_STA)` + `WiFi.begin()`, with a `WiFi.disconnect(true)` in the timeout
+  branch). Repeated stop/start cycles of the WiFi stack are what make it assert on this
+  core. It now brings STA up once and only restarts the association, and the timeout branch
+  leaves the radio on.
+
+**3. The display stayed lit during radio playback — and the first fix of it broke Bluetooth titles.**
+The shared metadata path called `wakeDisplay()` for every incoming title. A stream sends an
+ICY title every few seconds, so `lastActivityTime` was refreshed forever and
+`checkDisplaySleep()` never fired. The first attempt removed the wake outright and gated the
+scroll on `!displayState.isSleeping`, which also stopped **Bluetooth** titles from ever
+appearing: with AVRCP the panel sleeps 5 s after the last key press, so the title was copied
+into the buffer and then dropped because the panel was asleep, and nothing woke it. The rule
+is now source-aware:
+
+- **Bluetooth:** metadata wakes the panel. AVRCP titles arrive on track changes, which is
+  exactly when the user wants to see them; the panel then sleeps again 5 s later.
+- **Radio:** metadata never wakes it. ICY titles arrive every few seconds, so waking on them
+  kept the panel lit for as long as the station played.
+
+Both sources still paint the title whenever the panel is already awake.
+
+**4. Key presses had to wait for animations to finish — system-wide, not just radio.**
+Two separate mechanisms:
+- **General (the one that was reported as "the whole system"):** `handleIRCommands()` calls
+  `finishBoot()` when a key arrives during the boot chain, and `finishBoot()` set
+  `bootPhase = BOOT_PHASE_NONE` **without cancelling the in-flight boot scroll**. The
+  running scroll — HELLO, then the source-label ticker, up to ~5 s of chain — kept
+  repainting over whatever the key had just put on the panel, so presses looked ignored
+  until the animation finished. It happened in every mode because the boot chain is
+  mode-independent. Fixed by calling `stopAllAnimations()` in `finishBoot()`.
+- **Radio only:** `radioChangeStation()` called `radioConnectStation()` from inside the IR
+  handler, and that function releases the task watchdog around the HTTP open, so the
+  station-code blink froze mid-blink and further presses did nothing until it returned (up
+  to the 5 s HTTPClient connect timeout). Now `radioChangeStation()` only closes the old
+  stream and re-arms `RADIO_CONNECTING` (the state machine opens on a later pass, so the key
+  handler returns immediately), and both library sources set `http.setConnectTimeout(2500)`
+  (patch 3) to bound the stall. The open still blocks the loop for its duration
+  (~0.1-2.5 s); removing that entirely means running it on its own task.
+
+**Diagnostic left in place** (remove once confirmed): `loop()` logs any pass longer than
+150 ms, or `updateRadio()` longer than 100 ms, or the settings save longer than 60 ms, as
+
+```
+Loop: pass=…ms (radio=… save=…) mode=… ui=… anim=… heap=…
+```
+
+which distinguishes "the loop was blocked" from "the command was ignored" and names the
+phase. Other system-wide stalls this would reveal: the settings flash commit (fires 2 s
+after any change, tens of ms of flash erase while both cores stall) and the WiFi/Bluetooth
+bring-up that happens on a mode change.
+
+**5. Leaving radio rebooted the system.**
+Not a crash: `startBluetoothSink()` restarts the board on purpose whenever
+`radioBtMemFreed` is set, because `a2dp_sink->end(true)` hands the Bluetooth controller
+memory to the AAC decoder and that release cannot be undone at runtime. The source cycle was
+BT → AUX → RADIO → BT, so the only way out of radio was *through* Bluetooth and always hit
+that restart. The cycle is now **BT → RADIO → AUX → BT**: leaving radio lands on AUX (no
+reboot) and the restart happens only when Bluetooth is actually selected. Known trade-off:
+keeping the Bluetooth memory instead would remove the restart but take roughly 35 KB away
+from the decoder, which is already the tightest resource on this board.
+
+### B28 — P0 · HE-AAC (AAC+) stations corrupted the heap: the AAC output buffer was half the size Helix writes — patched
+
+**Reported by the user:** after removing a group of stations the radio became stable, with
+no idea why ("I don't know if it was the sample rate or something else").
+
+**It was not the sample rate.** Every retained station and several removed ones share
+44.1 kHz and 48 kHz, so the rate does not separate them. Two different faults did:
+
+#### Fault 1 — HE-AAC (SBR) overflowed the decoder's PCM buffer (the crash driver)
+
+`AudioGeneratorAAC.cpp:34` in the installed **ESP8266Audio 2.4.1**:
+
+```cpp
+outSample = (int16_t*)malloc(1024 * 2 * sizeof(uint16_t));   // 4,096 bytes
+```
+
+Helix `aacdec.c:186`:
+
+```c
+aacFrameInfo->outputSamps = aacDecInfo->nChans * AAC_MAX_NSAMPS * (aacDecInfo->sbrEnabled ? 2 : 1);
+```
+
+`AAC_MAX_NSAMPS` is 1024, so for stereo:
+
+| Stream | Helix writes | Buffer | Result |
+|---|---|---|---|
+| AAC-**LC** | 2 × 1024 = 2048 int16 = 4,096 B | 4,096 B | exact fit |
+| HE-AAC (**SBR**) | 2 × 1024 × 2 = 4096 int16 = **8,192 B** | 4,096 B | **4 KB overflow every frame** |
+
+The generator then also *read* 8,192 bytes out of the same 4,096-byte allocation
+(`outSample[curSample * 2 + 1]`, `curSample` up to 2047). Silent heap corruption, per SBR
+frame — hence intermittent break-up followed by a reset. Upstream master already fixed
+exactly this (`outSampleLen = 2048 * 2; // SBR enabled` on non-ESP8266); 2.4.1 predates the
+split.
+
+**Measured from the streams** (ADTS core rate + profile, cross-checked against the server's
+`ice-audio-info` — `ice-samplerate=44100` with a 22,050 Hz core *is* SBR):
+
+| Station | Core / profile | Advertised | SBR |
+|---|---|---|---|
+| all 15 retained Kenyan stations | 44.1/48 kHz, LC | — | no |
+| LBC / Smooth / Capital Xtra | 22,050, LC | 44,100 | **yes** |
+| Bahari FM, Radio Romania | 24,000 / 22,050, `aacp` | — | **yes** |
+| RMF FM (retained) | 22,050, `aacp` | — | **yes** |
+
+So the retained list happened to be *exclusively* AAC-LC (4,096 B exact fit), and every
+station that overflowed was in the removed group — plus **RMF FM**, which had been retained.
+
+**Fix applied** (`AudioGeneratorAAC.h` + `.cpp`, three sites, matching upstream):
+
+```cpp
+#ifdef ESP8266
+    const int outSampleLen = 1024 * 2;  // SBR disabled
+#else
+    const int outSampleLen = 2048 * 2;  // SBR enabled
+#endif
+```
+
+used by `malloc`, the preallocated carve and the `begin()` memset. Cost: **+4 KB heap per
+decoder**. Re-apply after any library update — 2.4.1 will silently restore the bug.
+
+#### Fault 2 — the 192/320 kbps LC feeds starve the 16 KB stream buffer
+
+Radio France's 192 kbps feeds and Radio Paradise's 320 kbps AAC are plain LC (no overflow),
+but they need 24-40 KB/s, i.e. 0.67 s and 0.4 s of buffer. When the ring runs dry,
+`FillBufferWithValidFrame()` returns false, `AudioGeneratorAAC::loop()` sets
+`running = false`, and the sketch treats that as a dead decoder and re-opens the stream —
+allocating the ~83 KB decoder each cycle. Those nine feeds are therefore still absent from
+the table; fixing them needs a larger buffer than this board's heap allows.
+
+**Stations brought back** (the SBR group): Bahari FM, LBC News UK, Smooth London,
+Capital Xtra, Radio Romania — 21 entries in total, RMF FM moved into that group.
+
+### B27 — P0 · The AAC decoder needs ~83 KB and cannot get it once WiFi is up — fixed by reserving the block before WiFi starts
+
+**The two facts that explain every failed attempt so far**
+
+1. **The decoder's real footprint** (read from the structs, and confirmed by the measured
+   108 KB the radio path consumed):
+   | Helix allocation | Size |
+   |---|---|
+   | `PSInfoBase` (`coef[2][1024]` + `sbrWorkBuf[2][1024]` + `overlap[2][1024]` = 24 KB of arrays, plus ADTS/ADIF headers, PCE, data/fill buffers) | **~26 KB** |
+   | `PSInfoSBR` (`sbr.c:108`, one malloc) | **50,788 B** |
+   | `buff` 1,600 + `outSample` 4,096 + `AACDecInfo` | **~5.8 KB** |
+   | **total, allocated in the constructor** | **~83 KB** |
+
+2. **The metric trap**: `EspClass::getMaxAllocHeap()` and `getFreeHeap()` are
+   `heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)` / `..._free_size(MALLOC_CAP_INTERNAL)`
+   (`cores/esp32/Esp.cpp`). `MALLOC_CAP_INTERNAL` **includes 32-bit-only IRAM**, which plain
+   `malloc()` can never be handed. That is why the log showed
+   `heap=149008 max block=69620` immediately followed by
+   `OOM in SBR, can't allocate 50788 bytes`: the reported "largest block" was not in the
+   pool `malloc` uses. The B25 guard was built on that number and therefore waved the
+   allocation through.
+
+**Fix (applied)**
+
+- `reserveAacDecoderMemory()` runs in `startRadio()` **before `radioWifiBegin()`** — the only
+  moment when the A2DP controller memory has just been released and WiFi has not yet
+  fragmented the 8-bit pool. It tries 90 / 84 / 76 / 68 / 60 KB with
+  `heap_caps_malloc(size, MALLOC_CAP_8BIT)` and logs each attempt with the *8-bit* free and
+  largest-block figures.
+- The decoder is then built as `AudioGeneratorAAC(block, size)`, i.e.
+  `AACInitDecoderPre`/`InitSBRPre`, which carve `AACDecInfo` + `PSInfoBase` + `PSInfoSBR` out
+  of that block with pointer arithmetic — **no allocation inside the decoder can fail
+  afterwards**, however fragmented the heap becomes.
+- The block is held for the whole radio session (reconnects re-carve from it) and freed in
+  `stopRadio()`.
+- Radio-path logs now report the **8-bit** pool instead of the INTERNAL figure, so the numbers
+  in the log finally correspond to what `malloc` can do.
+- Kept from the previous round: `new (std::nothrow)` + checks everywhere in the connect path,
+  and the 8 KB stream buffer.
+
+**If the reservation itself reports FAILED for every size**, the board genuinely cannot host
+the Helix decoder and the only remaining options are PSRAM hardware, an SBR-less build
+(decoder ~30 KB, HE-AAC streams then play band-limited), or reverting to the MP3 decoder
+(~12 KB, but loses every AAC station).
+
+### B26 — P0 · The AAC path leaves ~20 KB of heap, so streaming is unstable and the board resets — mitigated, structural fix pending
+
+**Reported from hardware** right after the B25 ordering fix (decoder now initialises):
+
+```
+Radio: Hot 96  (…)  heap=129020 max block=110580
+Radio: decoder+buffer ready, heap=20552 max block=14324
+I2S clock set to 48000 Hz
+… Radio: streaming … Title: hot96 Live … Display sleep
+→ audio unstable, then a reset after a while
+```
+
+**Budget, measured:** 129,020 → 20,552 bytes, i.e. the radio path consumes **~108 KB**:
+
+| Consumer | Approx. |
+|---|---|
+| `AudioGeneratorAAC`: `buff` 1.6 KB + `outSample` 4 KB + `PSInfoBase` + **`PSInfoSBR` 50,788** | ~67 KB |
+| `AudioFileSourceICYStream` + `HTTPClient` + lwIP / WiFi socket buffers | ~25 KB |
+| `AudioFileSourceBuffer` (16 KB at the time) | 16 KB |
+
+Helix's requirement is simply large, and with ~20 KB left the WiFi stack cannot allocate
+packet buffers — data then arrives in bursts (the unstable audio) and any `new` on that
+heap calls `abort()`, which is one of the ways the board reset.
+
+**Mitigated in the sketch**
+
+1. `RADIO_BUFFER_BYTES` **16 KB → 8 KB** — every KB there is a KB the WiFi stack cannot have.
+2. Every allocation in the connect path uses `new (std::nothrow)` and is checked, so a
+   failed allocation fails the **station** instead of aborting the CPU.
+3. `RADIO_MIN_HEADROOM` (24 KB): once the decoder exists, a station that would leave the
+   WiFi stack less than that is refused with an explicit log line and `noSt`.
+4. Per-step heap logging (`source open`, `decoder+buffer ready`) so the next run shows
+   exactly where the bytes go.
+
+**Structural options (not applied — need a decision)**
+
+| Option | Effect | Cost |
+|---|---|---|
+| **PSRAM module** (ESP32-WROVER) | plain `malloc` can be served from PSRAM, so the 50,788-byte SBR block and the stream buffer stay off the internal heap | new hardware; the core's PSRAM option must be enabled |
+| **Build Helix without SBR** (comment out the two `#define AAC_ENABLE_SBR` lines in `aaccommon.h` / `aacdec.h`) | decoder drops to ~16 KB → ~80 KB free → stable | AAC+ streams decode only the LC core: band-limited ("dull") audio on the 50-66 kbps Kenyan music stations and the 48 kbps Global feeds |
+| **Lazy SBR allocation** (patch `DecodeNextFrame` to call `InitSBR` the first time a stream signals SBR) | AAC-LC stations (Citizen, the vernacular set, France 192k, Radio Paradise) get ~80 KB free; SBR stations stay tight | decoder patch; AAC+ stations remain marginal |
+| **Revert to the MP3 build** (libmad, ~12 KB decoder) | ~100 KB free, proven stable | loses every AAC station, i.e. the whole reason for the switch |
+
+### B25 — P0 · The AAC decoder could not allocate its SBR state (heap-fragmentation, not heap size) — fixed
+
+**Reported from hardware**, on the first AAC-only flash:
+
+```
+Radio: Citizen 106.7  (...)  heap=149208 max block=86004
+OOM in SBR, can't allocate 50788 bytes
+Out of memory error! hAACDecoder==NULL
+Title: Radiocitizen Live
+Radio: Kiss 100  (...)  heap=148016 max block=86004
+OOM in SBR, can't allocate 50788 bytes
+Out of memory error! hAACDecoder==NULL
+```
+
+**Cause** (read out of the Helix sources, not guessed):
+
+- `AACInitDecoder()` (`aacdec.c:66`) does `AllocateBuffers()` and then, with
+  `AAC_ENABLE_SBR` set (`aaccommon.h:54`), **`InitSBR()`** — so the SBR state is claimed
+  **in the generator's constructor**, for every station, whether or not the stream is
+  AAC+.
+- `InitSBR` mallocs **`sizeof(PSInfoSBR)` = 50,788 bytes in one piece** (`sbr.c:108`;
+  only three mallocs exist in the whole decoder: `AACDecInfo`, `PSInfoBase`, `PSInfoSBR`).
+- `radioConnectStationBlocking()` built the source and then the **32 KB stream buffer**
+  before the decoder. On a heap with 149 KB free but a largest block of 86,004 B, the
+  32 KB buffer plus the HTTP/source allocations pulled that block below 50,788, so the
+  SBR malloc failed and `hAACDecoder` came back NULL — the decoder was dead for the whole
+  session while the ICY source happily kept parsing titles.
+
+**Fix**
+
+1. **Create the decoder before the stream buffer** (source → decoder → buffer), so the
+   50,788-byte request meets the largest block while it is still whole.
+2. `RADIO_BUFFER_BYTES` **32 KB → 16 KB** (~2 s at 64 kbps AAC+, 0.5 s at 320 kbps), which
+   is what keeps the post-decoder block big enough for the buffer and the HTTP client.
+3. A guard before construction — `ESP.getMaxAllocHeap() < RADIO_AAC_MIN_BLOCK` (52 KB) —
+   fails the station with an explicit log line and `noSt` on the panel instead of silently
+   running a NULL decoder.
+4. Diagnostics: the connect path now logs `heap=`/`max block=` before the decoder and
+   again after decoder+buffer, so a future failure is visible in the serial log.
+
+Note the ordering trap is invisible in the old code (the buffer looked harmless), and the
+`OOM in SBR` line is the only clue Helix gives.
+
+### Left open by request: preset trims are invisible to the channel-mode UI (P2)
+
+`applySoundModeToDsp()` writes the preset's fixed trim to the DSP (`MOVIE`: front /
+surround / center 60, sub 50) while `channelVolumes[]` keeps the user's own value, and
+`getCurrentChannelVolume()` returns the **user** value. So with a pinning preset active,
+channel mode shows a level the DSP does not have, the first volume key writes the user's
+value (an audible jump — up to 6 dB in `MOVIE`), and the next `applySoundModeToDsp()` /
+`restoreDSPState()` silently puts the trim back. Deliberately left as-is; the options are
+(a) treat the adjustment as the new user level and persist it, (b) treat it as a session
+override that the preset re-takes on the next mode change, or (c) keep the preset
+authoritative and refuse the key for pinned channels.
+
+### Needs hardware: the sound-mode mux address
+
+The sketch writes the mode selector to `MUX_SOUND_MODE_REGISTER_ADDR` = `0x00BA`, while
+this document's register paragraph says `0x00C4`. One is wrong, and the failure mode is
+quiet: the per-channel trims still change, so only the multiplexer cell stays put. The only
+SigmaStudio export on disk (`bluetooth_dsp_ir/DSP.xml`, 256 parameters, max address 278)
+belongs to the **older EQ design** — addresses 0-6 there are two DC blockers, a
+`SWGain1940DBAlg5` target/step pair and `PEQ1Chan2xB1` bands, and nothing exists at 186 or
+196 — so it cannot settle this. Confirm against the current export, or read the cell back
+over I2C.
+
 
 
 
@@ -404,7 +1463,7 @@ Lines 1630‑1672. `channelBlinkStart` is written exactly once (line 1211) and n
 | I12 | `getSegment()` 695‑767 | Every glyph is re‑spelled as raw `SEG14_*` expressions even though named constants exist (`SEG_A_CUST`, `SEG_B_CUST`, …) two dozen lines above. The two copies will drift. | Return the named constants; add a unit test asserting `getSegment('A') == SEG_A_CUST` etc. |
 | I13 | 201, 1368‑1450 | `const int NUM_SOUND_MODES = 7`, a hand‑written switch, and magic trims `50`/`60`. | `constexpr` count + preset table (see B2); add a `static_assert` on count vs enum. |
 | I14 | 218, 1083‑1085, 2369‑2396 | `sourceVolume[2]` indexed by `OperatingMode` with manual BT/AUX guards in three places. | A tiny `int &activeSourceVolume()` accessor with a bounds guard (or size the array to the enum). |
-| I15 | 686‑687 | `floatToFixedPoint()` truncates instead of rounding (`value * 8388608` then C cast). Sub‑LSB, but the doc comment also says both "5.23" and "Q8.23". | `lroundf()` + pick one format name. |
+| I15 | 686‑687 | `floatToFixedPoint()` truncates instead of rounding (`value * 8388608` then C cast). Sub‑LSB. The comment used to name two formats ("5.23" and "Q8.23") — **resolved 2026-10-04: the ADAU1401 is 5.23 throughout** (1 sign + 4 integer + 23 fractional, ±16 range). | `lroundf()` for the rounding half. |
 | I16 | many | `Serial.print` on every IR event and every volume step (~1 ms at 115200 per line) sits inside the control path. | Gate behind a `#define DEBUG_SERIAL 0` / build flag. |
 | I17 | 1046, 1110, 3110 | `ADAU1401 found/NOT found` messages name the wrong chip (the code and defines target the ADAU1466). | Rename for sanity when debugging a real board. |
 | I18 | 754‑755, 1226‑1230 | `startScrollText()` decides `uiState` by comparing pointers (`msg == STANDBY`, `msg == metadataSegments`). It works, but it's implicit coupling between a data array and a state. | Pass the target `DisplayState` explicitly. |
@@ -488,8 +1547,10 @@ There is no README and no version string. Add: wiring/pin table (including the W
 ## Appendix — issue‑ready backlog
 
 > Copy each block into your tracker as one issue.
-> **Status:** B2–B13 are fixed in the current revision (see the fix log at the top);
-> B1 and everything from section 3/4 below are still open.
+> **Status:** B2–B13 are fixed, and B16–B21 (internet radio plus the boot/BYE/channel-timer
+> fixes) are fixed in the current revision — see the fix log at the top and the
+> "Internet radio (MODE_RADIO)" section. B1, the preset-trim/channel-UI quirk and the
+> sound-mode mux address are still open, as is everything in section 3/4 below.
 
 **B1** `[P0][audio] Volume ramp never writes intermediate gain — 900 ms of silence then a hard jump`
 `updateVolumeRamp()` line 2085 has the per‑step `setGainParameter()` commented out while the comment above it claims otherwise. Expected: smooth 0→target fade over `FADE_OUT`‑like timing. Actual: single step to target after the display counter finishes; unmute path too. Fix or remove the ramp illusion and the comment.
@@ -523,6 +1584,20 @@ No re-arm, no bus unstick, no user guidance.
 **B12** `[P2][ui] Channel-mode 5 s timeout is duplicated and its comment is wrong`
 
 **B13** `[P2][ui] Sound-mode hold is cut short for SURROUND/THEATER (2000 ms fixed vs ~2370 ms animation)`
+
+**B16–B21, B24** `[fixed]` — internet radio P0 (`loop()` kept inside the MP3 decoder →
+task-watchdog reboot), dead station URL, parked sample rate on radio entry, boot-phase
+ownership, the never-clearing `BYE` frame, the channel-mode timer on the unmute path, and
+the `LoadProhibited` panic when a station drops the socket (fixed with a null guard in the
+installed ESP8266Audio copy — re-apply it after any library update). Full write-ups with
+the library evidence are in "Internet radio (MODE_RADIO)" above.
+
+**B22** `[P2][radio][ui] Preset trims are invisible to the channel-mode UI` — see that
+section; left open by request (three options listed there).
+
+**B23** `[P2][dsp][docs] Sound-mode mux address disagrees with the documentation`
+(`0x00BA` in code vs `0x00C4` in this document) — confirm against the current SigmaStudio
+export or read the cell back over I2C.
 
 **I19** `[tech-debt] Split the 3,310-line .ino into modules`
 **I20** `[tech-debt] Single display owner instead of 20 writers of uiState`

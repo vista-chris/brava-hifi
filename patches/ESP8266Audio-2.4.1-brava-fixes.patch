@@ -1,0 +1,170 @@
+Local fixes to ESP8266Audio 2.4.1 for BRAVA HiFi
+===============================================
+
+All three fixes are still absent from upstream master (checked 2026-10-03). Re-apply after
+every library update, otherwise:
+
+  * every HE-AAC ("AAC+") station corrupts the heap -> audio breaks up, board resets
+    (CODE_REVIEW.md B28)
+  * a station dropping its socket panics the loop task with LoadProhibited instead of
+    reconnecting (CODE_REVIEW.md B24)
+  * an unreachable station stalls the sketch's loop for the full 5 s HTTP connect timeout,
+    freezing the panel animation and the remote (CODE_REVIEW.md B29)
+
+Apply from the library root, i.e. the directory that contains `src/`
+(`<sketchbook>/libraries/ESP8266Audio`):
+
+    cd ~/Documents/Arduino/libraries/ESP8266Audio
+    git apply -p1 /path/to/brava-hifi/patches/ESP8266Audio-2.4.1-brava-fixes.patch
+
+or, without git:
+
+    patch -p1 < /path/to/brava-hifi/patches/ESP8266Audio-2.4.1-brava-fixes.patch
+
+Verify it is currently applied by trying to reverse it:
+
+    git apply -p1 -R --check /path/to/brava-hifi/patches/ESP8266Audio-2.4.1-brava-fixes.patch
+
+--------------------------------------------------------------------------------
+Fix 1 of 3: give the AAC decoder's PCM buffer room for SBR (HE-AAC / "AAC+")
+
+Helix reports outputSamps = nChans * 1024 * (sbrEnabled ? 2 : 1) and writes that many
+int16 samples per frame, but 2.4.1 allocated 1024 * 2 int16 (4096 bytes) on every target.
+A stereo HE-AAC frame therefore wrote 8192 bytes into a 4096-byte block - 4 KB of heap
+corruption per frame - and the generator then read past the end of the same block.
+Upstream master splits the size for ESP8266 (SBR off) and everything else (SBR on); this
+patch backports exactly that.
+
+--------------------------------------------------------------------------------
+Fix 2 of 3: null guard on HTTPClient::getStreamPtr()
+
+With ESP32 core 3.x getStreamPtr() returns nullptr as soon as the connection is gone, and
+both sources dereferenced it, panicking the loop task. Report an empty read instead: the
+decoder sees EOF, stops, and the caller reopens the stream.
+
+--------------------------------------------------------------------------------
+Fix 3 of 3: bound the stream-open timeout
+
+open() runs on the sketch's loop task, so the default 5 s connect timeout froze the display
+animation and the IR handling for seconds whenever a station was slow or unreachable. Both
+sources now use 2.5 s, which is still generous for DNS + TCP + headers on a working link.
+
+--------------------------------------------------------------------------------
+
+diff --git a/src/AudioGeneratorAAC.h b/src/AudioGeneratorAAC.h
+--- a/src/AudioGeneratorAAC.h
++++ b/src/AudioGeneratorAAC.h
+@@ -49,7 +49,17 @@
+     bool FillBufferWithValidFrame(); // Read until we get a valid syncword and min(feof, 2048) butes in the buffer
+ 
+     // Output buffering
+-    int16_t *outSample; //[1024 * 2]; // Interleaved L/R
++    // Helix writes nChans * 1024 * (sbrEnabled ? 2 : 1) int16 samples per frame, so an
++    // HE-AAC (SBR, "AAC+") stream needs twice the buffer an AAC-LC one does. The original
++    // 1024 * 2 made the decoder write 8192 bytes into a 4096-byte allocation on every SBR
++    // frame, corrupting the heap (instability, then resets). Same fix as upstream master;
++    // 2.4.1 predates the ESP8266/ESP32 split.
++#ifdef ESP8266
++    const int outSampleLen = 1024 * 2;  // SBR disabled
++#else
++    const int outSampleLen = 2048 * 2;  // SBR enabled
++#endif
++    int16_t *outSample; //[outSampleLen]; // Interleaved L/R
+     int16_t validSamples;
+     int16_t curSample;
+ 
+diff --git a/src/AudioGeneratorAAC.cpp b/src/AudioGeneratorAAC.cpp
+--- a/src/AudioGeneratorAAC.cpp
++++ b/src/AudioGeneratorAAC.cpp
+@@ -31,7 +31,7 @@
+     output = NULL;
+ 
+     buff = (uint8_t*)malloc(buffLen);
+-    outSample = (int16_t*)malloc(1024 * 2 * sizeof(uint16_t));
++    outSample = (int16_t*)malloc(outSampleLen * sizeof(uint16_t));
+     if (!buff || !outSample) {
+         audioLogger->printf_P(PSTR("ERROR: Out of memory in AAC\n"));
+         Serial.flush();
+@@ -62,7 +62,7 @@
+     uint8_t *p = (uint8_t*)preallocateSpace;
+     buff = (uint8_t*) p;
+     p += (buffLen + 7) & ~7;
+     outSample = (int16_t*) p;
+-    p += (1024 * 2 * sizeof(int16_t) + 7) & ~7;
++    p += (outSampleLen * sizeof(int16_t) + 7) & ~7;
+     int used = p - (uint8_t*)preallocateSpace;
+     int availSpace = preallocateSize - used;
+@@ -212,7 +212,7 @@
+     output->begin();
+ 
+     memset(buff, 0, buffLen);
+-    memset(outSample, 0, 1024 * 2 * sizeof(int16_t));
++    memset(outSample, 0, outSampleLen * sizeof(int16_t));
+ 
+ 
+     running = true;
+diff --git a/src/AudioFileSourceICYStream.cpp b/src/AudioFileSourceICYStream.cpp
+--- a/src/AudioFileSourceICYStream.cpp
++++ b/src/AudioFileSourceICYStream.cpp
+@@ -45,6 +45,10 @@
+     http.addHeader("Icy-MetaData", "1");
+     http.collectHeaders(hdr, 4);
+     http.setReuse(true);
++    // BRAVA: bound how long an unreachable station can stall the caller's loop. open() runs
++    // from the sketch's loop task, so the 5 s default froze the panel animation and the IR
++    // handling for seconds on every failed station change.
++    http.setConnectTimeout(2500);
+     http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+     int code = http.GET();
+     if (code != HTTP_CODE_OK) {
+@@ -115,7 +119,18 @@
+ #else
+     WiFiClient *stream = http.getStreamPtr();
+ #endif
+ 
++    // ESP32 core 3.x: HTTPClient::getStreamPtr() returns nullptr as soon as the
++    // connection is gone, and the code below used to dereference it - an unhandled
++    // LoadProhibited panic on the loop task the moment a station dropped the socket.
++    // Report an empty read instead: the decoder sees EOF, stops, and the caller
++    // (RadioI2SOutput/updateRadio) reopens the stream.
++    if (stream == nullptr) {
++        cb.st(STATUS_DISCONNECTED, PSTR("Stream disconnected"));
++        http.end();
++        return 0;
++    }
++
+     // Can't read past EOF...
+     if ((size > 0) && (len > (uint32_t)(pos - size))) {
+         len = pos - size;
+diff --git a/src/AudioFileSourceHTTPStream.cpp b/src/AudioFileSourceHTTPStream.cpp
+--- a/src/AudioFileSourceHTTPStream.cpp
++++ b/src/AudioFileSourceHTTPStream.cpp
+@@ -36,6 +36,9 @@
+     pos = 0;
+     http.begin(client, url);
+     http.setReuse(true);
++    // BRAVA: bound how long an unreachable station can stall the caller's loop - see the
++    // same change in AudioFileSourceICYStream.cpp
++    http.setConnectTimeout(2500);
+ #ifndef ESP32
+     http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+ #endif
+@@ -101,7 +104,18 @@
+ #else
+     WiFiClient *stream = http.getStreamPtr();
+ #endif
+ 
++    // ESP32 core 3.x: HTTPClient::getStreamPtr() returns nullptr as soon as the
++    // connection is gone, and the code below used to dereference it - an unhandled
++    // LoadProhibited panic on the loop task the moment a station dropped the socket.
++    // Report an empty read instead: the decoder sees EOF, stops, and the caller
++    // (RadioI2SOutput/updateRadio) reopens the stream.
++    if (stream == nullptr) {
++        cb.st(STATUS_DISCONNECTED, PSTR("Stream disconnected"));
++        http.end();
++        return 0;
++    }
++
+     // Can't read past EOF...
+     if ((size > 0) && (len > (uint32_t)(pos - size))) {
+         len = pos - size;

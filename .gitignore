@@ -1,10 +1,11 @@
-﻿# ---- secrets (never commit) ----
+# ---- secrets (never commit) ----
 ota_config.h
 arduino_secrets.h
 secrets.h
 
 # ---- Arduino / ESP32 build output ----
 build/
+.build-check/
 .pio/
 .vscode/
 *.elf
