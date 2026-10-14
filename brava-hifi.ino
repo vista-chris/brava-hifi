@@ -83,6 +83,18 @@
 #define IR_DEBOUNCE_MS 80   // NEC repeats every 108ms; 80ms debounce gives reliable volume repeat without ghost presses
 #define RAMP_STEP_INTERVAL 15
 #define RAMP_TOTAL_STEPS MAX_VOLUME
+// The hardware master-gain glide: a multi-step volume change is written to the DSP in 1 dB steps
+// instead of one jump, so no single write is a large enough discontinuity to be heard as a pop.
+// One 1 dB step per 10 ms is the same class of mechanism as the power-off fade (FADE_OUT_*), just
+// faster: a 40 dB move takes 400 ms. A change of HARDWARE_GLIDE_DIRECT_STEPS or less is written
+// once instead - 1 dB is inaudible, and gliding it would only add lag to a normal knob turn.
+#define HARDWARE_GLIDE_STEP_MS 10
+#define HARDWARE_GLIDE_STEP_STEPS 1
+#define HARDWARE_GLIDE_DIRECT_STEPS 1
+// 0 = no glide: every master change is a single write, as in every revision before the glide
+// existed. The switch exists so "does the symptom survive with the glide off?" can be answered by
+// a test rather than an argument.
+#define HARDWARE_GLIDE_ENABLED 1
 #define ANIM_FRAME_INTERVAL 100
 #define METADATA_DELAY 2000
 // How often a *changed* radio title may wake the sleeping panel. AVRCP only reports on track
@@ -368,6 +380,7 @@ struct TimerState {
     unsigned long lastI2SRetry;
     unsigned long lastIR;
     unsigned long lastRampStep;
+    unsigned long lastGlideStep;  // hardware master-gain glide, see startHardwareGlide()
     unsigned long lastErrorCheck;
     unsigned long powerSequenceStart;
     unsigned long lastFadeStep;
@@ -1056,6 +1069,8 @@ bool isPlausibleText(const char *str, size_t maxLen);
 bool sanitizeToAscii(const char *src, size_t srcMax, char *dst, size_t dstSize);
 void showVolume(int volIndex);
 void startVolumeRamp(int targetVolume);
+bool startHardwareGlide(int targetStep);
+void updateHardwareGlide();
 int *getCurrentChannelVolume();
 void setupOtaCallbacks();
 void startOtaWifi();
@@ -1461,10 +1476,28 @@ bool checkI2CConnection() {
   return connected;
 }
 
+// The master cell as last confirmed written, and whether that is known at all. Kept out of
+// dspAppliedState deliberately: the master is not part of the sound mode, and that struct is
+// rebuilt from the preset on every mode apply. Only a *successful* master write records a value
+// here, which is what lets the glide refuse to step from a position it would otherwise have to
+// invent.
+static int dspMasterStep = 0;
+static bool dspMasterKnown = false;
+
+// The master-gain glide, advanced from loop(). Declared here because restoreDSPState() has to be
+// able to abandon one: it writes the cell authoritatively, and a glide still walking towards an
+// older target would overwrite it.
+static bool hwGlideActive = false;
+static int hwGlideTarget = 0;
+
 void restoreDSPState(bool keepMasterMuted) {
   if (!systemState.i2cConnectionValid) {
     return;
   }
+
+  // This push decides the master cell outright, so any glide still walking towards an older
+  // target is abandoned rather than allowed to land on top of it.
+  hwGlideActive = false;
 
   // Routing and trims first, master volume last: the gain that unmutes the path is written
   // only once the mode is actually in place, and a partial apply is reported as one failure
@@ -1566,6 +1599,20 @@ struct DspModeState {
 static DspModeState dspAppliedState = {0, {0, 0, 0, 0}};
 static bool dspAppliedStateValid = false;
 
+// Where the master cell actually is, and whether that is known at all. The glide refuses to run
+// without it: stepping from an invented position would write a value that is itself a jump, which
+// is the discontinuity the glide exists to remove. dspAppliedStateValid is required as well
+// because a brownout clears the DSP's parameter RAM while its I2C still answers, so a master
+// value recorded before a power-on can no longer be trusted - powerOnSystem() invalidates that
+// flag, and restoreDSPState() rebuilds both it and the master value.
+static bool masterValueIfKnown(int *out) {
+  if (!dspAppliedStateValid || !dspMasterKnown) {
+    return false;
+  }
+  *out = dspMasterStep;
+  return true;
+}
+
 // Keeps the rollback mirror honest. The four channel trims are not written only by
 // applySoundModeToDspChecked(): the channel-mode UI moves them straight through
 // setGainParameter(), and a rollback that restored a trim from before the user's own
@@ -1634,6 +1681,13 @@ bool setGainParameter(uint16_t register_addr, int step) {
     return false;
   }
   mirrorDspTrim(register_addr, step);
+  if (register_addr == MASTER_VOLUME_REGISTER_ADDR) {
+    // The one place a successful master write is recorded. The glide reads this to know where the
+    // cell actually is, so it must only ever be updated by a write that landed - and the raw
+    // writers used by the rollback path never touch a master cell, so this is the whole story.
+    dspMasterStep = constrain(step, MIN_VOLUME, MAX_VOLUME);
+    dspMasterKnown = true;
+  }
   return true;
 }
 
@@ -3051,6 +3105,111 @@ void checkCommandDisplayTimeout() {
 
 // --- Volume Ramp ---
 
+// Takes responsibility for putting the master cell at `target`. Returns true when that has been
+// dealt with - written directly, already correct, or handed to the glide - and false when nothing
+// was written because the cell must not be touched at all (unpowered, muted, a fault, or a master
+// position that cannot be trusted).
+//
+// A false from an untrustworthy mirror is not a lost volume change: the caller has already
+// recorded the new level in audioState.channelVolumes[0], and the next restoreDSPState() - a
+// reconnect, a mode change, an I2C recovery - writes it. Declining is the point: writing from an
+// invented starting position would be the very jump the glide exists to remove.
+bool startHardwareGlide(int targetStep) {
+  const int target = constrain(targetStep, MIN_VOLUME, MAX_VOLUME);
+
+#if !HARDWARE_GLIDE_ENABLED
+  return setGainParameter(MASTER_VOLUME_REGISTER_ADDR, target);
+#else
+  // Any new request supersedes the one in flight. Without this, a request that took the direct
+  // path below would leave hwGlideTarget pointing at the previous, further destination, and
+  // updateHardwareGlide() would carry on walking towards it.
+  hwGlideActive = false;
+
+  if (!systemState.isPoweredOn || audioState.isMuted || systemState.i2cError ||
+      systemState.i2sError || !systemState.i2cConnectionValid ||
+      audioState.isFadingOut || audioState.isRampingUp) {
+    return false;
+  }
+
+  int current = 0;
+  if (!masterValueIfKnown(&current)) {
+    LOG_DEBUG("Glide: master position unknown - volume change not written\n");
+    return false;
+  }
+
+  const int distance = abs(target - current);
+  if (distance == 0) {
+    return true;
+  }
+  if (distance <= HARDWARE_GLIDE_DIRECT_STEPS) {
+    return setGainParameter(MASTER_VOLUME_REGISTER_ADDR, target);
+  }
+
+  hwGlideTarget = target;
+  hwGlideActive = true;
+  timers.hw.lastGlideStep = millis();
+  LOG_DEBUG("Glide: %d -> %d\n", current, target);
+  return true;
+#endif
+}
+
+// Walks the master cell one step towards the glide target, at most one step per
+// HARDWARE_GLIDE_STEP_MS. Each step re-reads the cell's recorded position, so a key held down
+// simply re-targets from wherever the glide has reached.
+void updateHardwareGlide() {
+#if !HARDWARE_GLIDE_ENABLED
+  return;
+#else
+  if (!hwGlideActive) {
+    return;
+  }
+
+  // Anything here means something else owns the master cell now - a mute, a power-off, the
+  // power-off fade, the panel ramp, a bus fault or an I2S rebuild - so abandon the glide instead
+  // of walking against it.
+  if (!systemState.isPoweredOn || audioState.isMuted || systemState.i2cError ||
+      systemState.i2sError || !systemState.i2cConnectionValid ||
+      audioState.isFadingOut || audioState.isRampingUp) {
+    hwGlideActive = false;
+    return;
+  }
+
+  if (millis() - timers.hw.lastGlideStep < HARDWARE_GLIDE_STEP_MS) {
+    return;
+  }
+  timers.hw.lastGlideStep = millis();
+
+  int current = 0;
+  if (!masterValueIfKnown(&current)) {
+    hwGlideActive = false;
+    return;
+  }
+
+  // max(1, ...) matters even though the constant above is 1: a step of 0 would write the same
+  // value for ever and never arrive, leaving hwGlideActive set for good.
+  const int step = max(1, (int)HARDWARE_GLIDE_STEP_STEPS);
+  const int next = (hwGlideTarget > current) ? min(current + step, hwGlideTarget)
+                                             : max(current - step, hwGlideTarget);
+  const bool arrived = (next == hwGlideTarget);
+
+  // A failed write means the cell is in an unknown state, so the glide stops here rather than
+  // continuing from a value that may never have landed. The requested level is still in
+  // audioState.channelVolumes[0]: checkAndRecoverErrors() -> recoverI2C() and the next
+  // restoreDSPState() push it.
+  if (!setGainParameter(MASTER_VOLUME_REGISTER_ADDR, next)) {
+    hwGlideActive = false;
+    LOG_ERROR("Glide: write failed - stopping with %d steps still to go\n",
+              abs(hwGlideTarget - current));
+    return;
+  }
+
+  if (arrived) {
+    hwGlideActive = false;
+    LOG_DEBUG("Glide: arrived at %d\n", hwGlideTarget);
+  }
+#endif
+}
+
 void startVolumeRamp(int targetVolume) {
   if (systemState.i2cError || systemState.i2sError ||
       !systemState.isPoweredOn) {
@@ -3094,10 +3253,18 @@ void updateVolumeRamp() {
       LOG_DEBUG("Ramp complete\n");
       audioState.isRampingUp = false;
       audioState.channelVolumes[0] = audioState.rampTargetVolume;
-      if (setGainParameter(MASTER_VOLUME_REGISTER_ADDR,
-                           audioState.rampTargetVolume)) {
-        audioState.isMuted = false;
-      } else {
+      // The panel ramp only animates the display: the cell itself is written once, here, so this
+      // was a single 0 -> target jump and the last remaining one on the unmute paths. It glides
+      // instead, which is what makes an unmute by the mute key come up smoothly too. The mute is
+      // cleared first because the glide declines while muted, and the ramp completing IS the
+      // unmute; if nothing could be written at all it is put back, so "muted" and "the cell is at
+      // 0" cannot disagree.
+      const bool wasMuted = audioState.isMuted;
+      audioState.isMuted = false;
+      if (!startHardwareGlide(audioState.rampTargetVolume) &&
+          !setGainParameter(MASTER_VOLUME_REGISTER_ADDR,
+                            audioState.rampTargetVolume)) {
+        audioState.isMuted = wasMuted;
         LOG_ERROR("Ramp final step failed\n");
       }
 
@@ -3137,13 +3304,25 @@ void adjustVolume(bool increase) {
 
     if (displayState.channelModeActive) {
       setGainParameter(regAddr, *volumePtr);
+      // Leaving mute has to release the MASTER cell, not just the channel trim this branch
+      // adjusts: it used to write only the trim, so unmuting with a channel selected said
+      // "unmuted" while the master stayed at 0 and the unit stayed silent. The master's own
+      // 0 -> target climb is the same jump the glide exists to remove, so it glides too.
+      startHardwareGlide(audioState.channelVolumes[0]);
       showVolume(*volumePtr);
       setUiState(DISP_CHANNEL_ADJUST);
       // same refresh the unmuted path does: the 5 s deadline is measured from the
       // user's last adjustment, not from when channel mode was entered
       timers.display.channelModeStart = millis();
     } else {
-      startVolumeRamp(*volumePtr);
+      // Unmute by the volume key. This is the worst case for a pop - the cell is at 0 (mute) and
+      // has to reach the target - and it used to be handed whole to the 900 ms panel ramp. The
+      // glide gets there in ~10 ms per dB, so the audio comes back in a few hundred ms while
+      // still walking the gain instead of snapping it. The panel ramp is dropped rather than run,
+      // so the two cannot both own the cell. isMuted was cleared above, which is what lets the
+      // glide run at all.
+      displayState.rampUpPending = false;
+      startHardwareGlide(*volumePtr);
       setUiState(DISP_VOLUME);
     }
 
@@ -3178,7 +3357,17 @@ void adjustVolume(bool increase) {
   *volumePtr = increase ? min(MAX_VOLUME, *volumePtr + 1)
                         : max(MIN_VOLUME, *volumePtr - 1);
 
-  if (setGainParameter(regAddr, *volumePtr)) {
+  if (regAddr == MASTER_VOLUME_REGISTER_ADDR) {
+    // The master cell: glide to the new step rather than jumping to it. Holding the key retargets
+    // the glide from wherever it has actually reached, so rapid repeats walk the cell instead of
+    // stacking one large jump on another. A channel trim is a different cell and is still written
+    // directly, which is also what its own display path expects.
+    if (startHardwareGlide(*volumePtr)) {
+      markSettingsDirty();
+      DBG_PRINT(F("Vol: "));
+      DBG_PRINTLN(*volumePtr);
+    }
+  } else if (setGainParameter(regAddr, *volumePtr)) {
     markSettingsDirty();
     DBG_PRINT(F("Vol: "));
     DBG_PRINTLN(*volumePtr);
@@ -5043,6 +5232,7 @@ void loop() {
 
   updatePowerSequence();
   updateVolumeRamp();
+  updateHardwareGlide();
   updateScrollText();
   updateChannelIntro();
   updateChannelBlink();
