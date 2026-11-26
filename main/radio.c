@@ -963,6 +963,25 @@ static void attempt_connect(void)
     set_state(RADIO_STREAMING);
 }
 
+/**
+ * A socket error while Wi-Fi is down is the link's fault, not the station's.
+ * Park in RADIO_NO_WIFI with the 15 s hold-off instead of spending the
+ * three-failure budget, so a temporary Wi-Fi blip cannot end in a permanent
+ * noSt that only a manual station change clears.
+ *
+ * Returns true when the caller should return without touching s_fails.
+ */
+static bool park_if_wifi_lost(void)
+{
+    if (wifi_connected()) {
+        return false;
+    }
+    ESP_LOGW(TAG, "Wi-Fi is down - holding the station instead of counting a failure");
+    set_state(RADIO_NO_WIFI);
+    s_retry_at = now_ms() + NO_WIFI_RETRY_MS;
+    return true;
+}
+
 static void stream_once(void)
 {
     if (!s_enabled) {
@@ -1069,6 +1088,10 @@ static void stream_once(void)
         ESP_LOGW(TAG, "stream ended by server");
         stream_close();
         vTaskDelay(pdMS_TO_TICKS(500));
+        /* A dropped Wi-Fi link also reads as EOF here. */
+        if (park_if_wifi_lost()) {
+            return;
+        }
         s_fails++;
         set_state(s_fails >= FAIL_LIMIT ? RADIO_NO_STATION : RADIO_CONNECTING);
         return;
@@ -1083,6 +1106,9 @@ static void stream_once(void)
 
     ESP_LOGW(TAG, "recv error %d", errno);
     stream_close();
+    if (park_if_wifi_lost()) {
+        return;
+    }
     s_fails++;
     set_state(s_fails >= FAIL_LIMIT ? RADIO_NO_STATION : RADIO_CONNECTING);
 }
