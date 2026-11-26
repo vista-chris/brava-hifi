@@ -693,10 +693,11 @@ static void channel_tick(void)
 static uint8_t s_sleep_index = 0;   /* 0 = off, 1 = 30, 2 = 60, 3 = 90 min */
 static uint32_t s_sleep_at = 0;     /* deadline, 0 = no timer */
 
-static bool s_power_key_down = false;
-static bool s_power_key_long_fired = false;
-static uint32_t s_power_key_press_ms = 0;
-static uint32_t s_power_key_last_ms = 0;
+static atomic_bool s_power_key_down = false;
+static atomic_bool s_power_key_long_fired = false;
+/* The IR task records the press/repeat times; the main loop reads them. */
+static _Atomic uint32_t s_power_key_press_ms = 0;
+static _Atomic uint32_t s_power_key_last_ms = 0;
 
 static void set_power(bool on)
 {
@@ -792,24 +793,24 @@ static void sleep_timer_cycle(void)
  */
 static void power_key_tick(void)
 {
-    if (!s_power_key_down) {
+    if (!atomic_load(&s_power_key_down)) {
         return;
     }
 
     uint32_t now = now_ms();
-    uint32_t held = now - s_power_key_press_ms;
-    bool still_down = (now - s_power_key_last_ms) < POWER_KEY_IDLE_MS;
+    uint32_t held = now - atomic_load(&s_power_key_press_ms);
+    bool still_down = (now - atomic_load(&s_power_key_last_ms)) < POWER_KEY_IDLE_MS;
 
     if (still_down) {
-        if (!s_power_key_long_fired && held >= POWER_LONG_PRESS_MS) {
-            s_power_key_long_fired = true;
+        if (!atomic_load(&s_power_key_long_fired) && held >= POWER_LONG_PRESS_MS) {
+            atomic_store(&s_power_key_long_fired, true);
             sleep_timer_cycle();
         }
         return;
     }
 
-    s_power_key_down = false;
-    if (!s_power_key_long_fired) {
+    atomic_store(&s_power_key_down, false);
+    if (!atomic_load(&s_power_key_long_fired)) {
         set_power(!s_cfg.powered);
     }
 }
@@ -1501,6 +1502,8 @@ static void cli_on_info(void)
 
 /* --- web API hooks --------------------------------------------------------- */
 
+#if CONFIG_BRAVA_WEB_API
+
 /* Called from webapi_poll() on the main task, so everything below may touch the
  * settings, the DSP, the panel and the source modules exactly like a key press
  * would. The HTTP handlers themselves never call these directly. */
@@ -1630,6 +1633,8 @@ static bool web_set_source(const char *name)
     return true;
 }
 
+#endif /* CONFIG_BRAVA_WEB_API */
+
 #if CONFIG_BRAVA_WEB_API_STANDALONE
 /**
  * Keep the status-only server in step with the source (Kconfig option, off by
@@ -1697,14 +1702,14 @@ static void on_ir(uint8_t address, uint8_t command, bool repeat)
          * timer, and only the main loop can tell the two apart (see
          * power_key_tick()). Each frame just keeps the press alive. */
         if (repeat) {
-            if (s_power_key_down) {
-                s_power_key_last_ms = now;
+            if (atomic_load(&s_power_key_down)) {
+                atomic_store(&s_power_key_last_ms, now);
             }
         } else {
-            s_power_key_down = true;
-            s_power_key_long_fired = false;
-            s_power_key_press_ms = now;
-            s_power_key_last_ms = now;
+            atomic_store(&s_power_key_long_fired, false);
+            atomic_store(&s_power_key_press_ms, now);
+            atomic_store(&s_power_key_last_ms, now);
+            atomic_store(&s_power_key_down, true);
         }
         break;
 
@@ -2179,6 +2184,7 @@ void app_main(void)
     };
     cli_start(&hooks);
 
+#if CONFIG_BRAVA_WEB_API
     static const webapi_hooks_t web_hooks = {
         .status = web_status,
         .set_volume = web_set_volume,
@@ -2190,6 +2196,7 @@ void app_main(void)
     if (web_err != ESP_OK) {
         ESP_LOGW(TAG, "web API unavailable: %s", esp_err_to_name(web_err));
     }
+#endif
 
     esp_task_wdt_config_t wdt_cfg = {
         .timeout_ms = 10000,
