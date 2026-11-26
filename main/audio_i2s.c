@@ -10,15 +10,47 @@
 #include "driver/i2s_std.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 
 #include "brava_pins.h"
 
 static const char *TAG = "audio_i2s";
 
+/* Underrun reporting. A short write means the DMA asked for samples the decoder
+ * could not supply in time - the audible version of that is a click or a gap.
+ * Isolated short writes are normal at stream start; a burst of more than ten
+ * inside five seconds is a real starvation and is reported to the panel. */
+#define UNDERRUN_WINDOW_MS 5000
+#define UNDERRUN_BURST     10
+
 static i2s_chan_handle_t s_tx = NULL;
 static uint32_t s_rate = 0;
 static uint32_t s_short_writes = 0;
+
+/* Written from whichever task owns the audio path, read and cleared by the main
+ * loop, so the burst counters and the alarm share one spinlock. */
+static portMUX_TYPE s_underrun_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t s_burst_start_ms = 0;
+static uint32_t s_burst_writes = 0;
+static bool s_underrun_alarm = false;
+
+static void note_short_write(void)
+{
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+
+    portENTER_CRITICAL(&s_underrun_lock);
+    if (s_burst_writes == 0 ||
+        (uint32_t)(now - s_burst_start_ms) >= UNDERRUN_WINDOW_MS) {
+        s_burst_start_ms = now;
+        s_burst_writes = 0;
+    }
+    s_burst_writes++;
+    if (s_burst_writes > UNDERRUN_BURST) {
+        s_underrun_alarm = true;
+    }
+    portEXIT_CRITICAL(&s_underrun_lock);
+}
 
 esp_err_t audio_i2s_init(uint32_t sample_rate)
 {
@@ -110,10 +142,12 @@ size_t audio_i2s_write(const void *data, size_t len)
         /* This runs in the A2DP data callback: count and move on rather than
          * log per packet, or a stalled stream floods the console. */
         s_short_writes++;
+        note_short_write();
         return 0;
     }
     if (written != len) {
         s_short_writes++;
+        note_short_write();
     }
     return written;
 }
@@ -121,4 +155,21 @@ size_t audio_i2s_write(const void *data, size_t len)
 uint32_t audio_i2s_short_writes(void)
 {
     return s_short_writes;
+}
+
+bool audio_i2s_underrun_alarm(void)
+{
+    bool flagged;
+
+    portENTER_CRITICAL(&s_underrun_lock);
+    flagged = s_underrun_alarm;
+    portEXIT_CRITICAL(&s_underrun_lock);
+    return flagged;
+}
+
+void audio_i2s_clear_underrun_alarm(void)
+{
+    portENTER_CRITICAL(&s_underrun_lock);
+    s_underrun_alarm = false;
+    portEXIT_CRITICAL(&s_underrun_lock);
 }

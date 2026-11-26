@@ -180,9 +180,17 @@ static uint32_t s_vol_ramp_next = 0;
  * ready. See source_mute_tick(). */
 static bool s_source_ready = false;
 
+/* I2S underrun notice: the panel blinks "buff" for this long, then returns to
+ * whatever the base is. */
+#define BUFF_BLINK_MS       2000
+#define BUFF_BLINK_FRAME_MS 400
+
 /* Mirrors bt_audio_set_output_enabled(): the PCM gate only changes with the
  * source, so this avoids a redundant call (and log line) on every switch. */
 static bool s_bt_output_enabled = true;
+
+/* Non-zero while the underrun notice owns the panel (see the main loop). */
+static uint32_t s_buff_blink_until = 0;
 
 /* Boot banner sequence: 0 idle, 1 HELLO, 2 source label, 3 sound mode. */
 static uint8_t s_boot_stage = 0;
@@ -1982,6 +1990,21 @@ void app_main(void)
         bt_state_tick();
         source_mute_tick();
         volume_ramp_tick();
+
+        /* I2S starvation: blink "buff" for two seconds. Only when the panel is
+         * free - a banner or a volume animation matters more, and the flag stays
+         * pending until it can be shown. */
+        if (audio_i2s_underrun_alarm() && s_cfg.powered && !s_update_mode && !ui_busy()) {
+            audio_i2s_clear_underrun_alarm();
+            s_buff_blink_until = now + BUFF_BLINK_MS;
+            ui_blink("buff", BUFF_BLINK_FRAME_MS);
+            ESP_LOGW(TAG, "I2S underruns (%" PRIu32 " short writes) - showing buff",
+                     audio_i2s_short_writes());
+        }
+        if (s_buff_blink_until != 0 && (int32_t)(now - s_buff_blink_until) >= 0) {
+            s_buff_blink_until = 0;
+            ui_cancel();
+        }
 
         if (atomic_exchange(&s_bt_title_new, false)) {
             if (s_cfg.mode == BRAVA_MODE_BLUETOOTH && s_cfg.powered) {
