@@ -129,6 +129,10 @@ static uint32_t s_bt_next_retry = 0;
 static uint8_t s_bt_retries = 0;
 static volatile bool s_bt_title_new = false;
 static char s_bt_title[80];
+/* s_bt_title[] is written by the Bluetooth task (AVRCP metadata) and read by the
+ * main loop. strncpy() copying a few dozen bytes is not atomic, so a repaint
+ * could catch a half-updated string; both sides take this lock. */
+static portMUX_TYPE s_bt_title_lock = portMUX_INITIALIZER_UNLOCKED;
 
 /* Radio browsing state. */
 static bool s_radio_ready = false;
@@ -729,6 +733,9 @@ static void set_power(bool on)
 static volatile bool s_bt_name_new = false;
 static char s_bt_name_live[40];   /* written by the BT task */
 static char s_bt_peer_name[40];   /* owned by the main task */
+/* Same hand-off as s_bt_title: the Bluetooth task writes the live name, the main
+ * loop copies it out when the "new name" flag is up. */
+static portMUX_TYPE s_bt_name_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t s_bt_stage = 0;    /* 1 CONNECT, 2 wait name, 3 name, 4 codec */
 static uint32_t s_bt_connect_at = 0;
 
@@ -741,15 +748,19 @@ static uint32_t s_bt_connect_at = 0;
 static void on_peer_name(const char *name)
 {
     if (name == NULL) {
+        portENTER_CRITICAL(&s_bt_name_lock);
         s_bt_name_live[0] = '\0';
+        portEXIT_CRITICAL(&s_bt_name_lock);
         s_bt_name_new = true;
         return;
     }
     if (name[0] == '\0') {
         return;
     }
+    portENTER_CRITICAL(&s_bt_name_lock);
     strncpy(s_bt_name_live, name, sizeof(s_bt_name_live) - 1);
     s_bt_name_live[sizeof(s_bt_name_live) - 1] = '\0';
+    portEXIT_CRITICAL(&s_bt_name_lock);
     s_bt_name_new = true;
 }
 
@@ -773,7 +784,9 @@ static void bt_banner_tick(void)
 
     if (s_bt_name_new) {
         s_bt_name_new = false;
+        portENTER_CRITICAL(&s_bt_name_lock);
         strncpy(s_bt_peer_name, s_bt_name_live, sizeof(s_bt_peer_name) - 1);
+        portEXIT_CRITICAL(&s_bt_name_lock);
         s_bt_peer_name[sizeof(s_bt_peer_name) - 1] = '\0';
     }
 
@@ -1629,8 +1642,10 @@ static void on_bt_title(const char *title)
     if (title == NULL || title[0] == '\0') {
         return;
     }
+    portENTER_CRITICAL(&s_bt_title_lock);
     strncpy(s_bt_title, title, sizeof(s_bt_title) - 1);
     s_bt_title[sizeof(s_bt_title) - 1] = '\0';
+    portEXIT_CRITICAL(&s_bt_title_lock);
     s_bt_title_new = true;
 }
 
@@ -1968,7 +1983,13 @@ void app_main(void)
         if (s_bt_title_new) {
             s_bt_title_new = false;
             if (s_cfg.mode == BRAVA_MODE_BLUETOOTH && s_cfg.powered) {
-                metadata_schedule(s_bt_title);
+                /* Copy under the lock: metadata_schedule() only reads the text,
+                 * but the Bluetooth task may be writing the next title. */
+                char title[sizeof(s_bt_title)];
+                portENTER_CRITICAL(&s_bt_title_lock);
+                memcpy(title, s_bt_title, sizeof(title));
+                portEXIT_CRITICAL(&s_bt_title_lock);
+                metadata_schedule(title);
             }
         }
 
@@ -1987,6 +2008,12 @@ void app_main(void)
         }
 
         if (++ticks % 100 == 0) {
+            /* Snapshot the Bluetooth title: the log must not read a string the
+             * Bluetooth task is halfway through replacing. */
+            char bt_title_log[sizeof(s_bt_title)];
+            portENTER_CRITICAL(&s_bt_title_lock);
+            memcpy(bt_title_log, s_bt_title, sizeof(bt_title_log));
+            portEXIT_CRITICAL(&s_bt_title_lock);
             ESP_LOGI(TAG, "state: conn=%d stream=%d codec=%s rate=%" PRIu32
                      " mode=%u vol=%u snd=%s muted=%d ir=%" PRIu32 " dsp=%d"
                      " radio=%d stn=%s stage=%d frames=%" PRIu32 " errs=%" PRIu32
@@ -1999,7 +2026,7 @@ void app_main(void)
                      s_cfg.mode == BRAVA_MODE_RADIO ? radio_station_code(radio_station()) : "-",
                      radio_stage(), radio_frames(), radio_decode_errors(),
                      (int)airplay_state(), airplay_frames(), airplay_errors(),
-                     audio_i2s_short_writes(), radio_title(), s_bt_title,
+                     audio_i2s_short_writes(), radio_title(), bt_title_log,
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
         }
     }
