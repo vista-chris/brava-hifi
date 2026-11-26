@@ -195,42 +195,103 @@ esp_err_t settings_save_if_changed(const brava_settings_t *s)
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (s_saved_valid) {
-        bool same = s->vol_bt == s_saved.vol_bt && s->vol_aux == s_saved.vol_aux &&
-                    s->vol_radio == s_saved.vol_radio &&
-                    s->vol_airplay == s_saved.vol_airplay &&
-                    memcmp(s->trims, s_saved.trims, sizeof(s->trims)) == 0 &&
-                    s->brightness == s_saved.brightness && s->mode == s_saved.mode &&
-                    s->sound_mode == s_saved.sound_mode && s->powered == s_saved.powered &&
-                    s->station == s_saved.station && s->have_peer == s_saved.have_peer &&
-                    memcmp(s->peer_bda, s_saved.peer_bda, sizeof(s->peer_bda)) == 0 &&
-                    strncmp(s->bt_name, s_saved.bt_name, sizeof(s->bt_name)) == 0;
-        if (same) {
-            return ESP_OK;
-        }
+    /* Compare each field with the last state written and touch only the keys
+     * that differ. The caller debounces this to one call every 2 s, but a volume
+     * nudge still used to rewrite all fifteen keys; NVS rewrites whole pages, so
+     * that is real flash wear for one changed byte. Without a baseline (the
+     * first save after boot) every key is written. */
+    const brava_settings_t *prev = s_saved_valid ? &s_saved : NULL;
+
+    const bool vol_bt = prev == NULL || s->vol_bt != prev->vol_bt;
+    const bool vol_aux = prev == NULL || s->vol_aux != prev->vol_aux;
+    const bool vol_radio = prev == NULL || s->vol_radio != prev->vol_radio;
+    const bool vol_airplay = prev == NULL || s->vol_airplay != prev->vol_airplay;
+    bool trim[4];
+    for (int i = 0; i < 4; i++) {
+        trim[i] = prev == NULL || s->trims[i] != prev->trims[i];
+    }
+    const bool brightness = prev == NULL || s->brightness != prev->brightness;
+    const bool mode = prev == NULL || s->mode != prev->mode;
+    const bool sound_mode = prev == NULL || s->sound_mode != prev->sound_mode;
+    const bool station = prev == NULL || s->station != prev->station;
+    const bool power = prev == NULL || s->powered != prev->powered;
+    const bool bt_name =
+        prev == NULL || strncmp(s->bt_name, prev->bt_name, sizeof(s->bt_name)) != 0;
+    /* The peer key is a blob and its presence matters: forgetting a peer has to
+     * erase the key, not rewrite the old address. */
+    const bool peer = prev == NULL || s->have_peer != prev->have_peer ||
+                      (s->have_peer &&
+                       memcmp(s->peer_bda, prev->peer_bda, sizeof(s->peer_bda)) != 0);
+
+    bool any = vol_bt || vol_aux || vol_radio || vol_airplay || brightness || mode ||
+               sound_mode || station || power || bt_name || peer;
+    for (int i = 0; i < 4; i++) {
+        any = any || trim[i];
+    }
+    if (!any) {
+        return ESP_OK;
     }
 
     nvs_handle_t h;
     ESP_RETURN_ON_ERROR(nvs_open(NS_NAME, NVS_READWRITE, &h), TAG, "nvs_open rw");
 
-    nvs_set_i32(h, K_VOL_MASTER, s->vol_bt);
-    nvs_set_i32(h, K_VOL_MASTER_AUX, s->vol_aux);
-    nvs_set_i32(h, K_VOL_RADIO, s->vol_radio);
-    nvs_set_i32(h, K_VOL_AIRPLAY, s->vol_airplay);
-    nvs_set_i32(h, K_VOL_FRONT, s->trims[0]);
-    nvs_set_i32(h, K_VOL_SURR, s->trims[1]);
-    nvs_set_i32(h, K_VOL_CENTER, s->trims[2]);
-    nvs_set_i32(h, K_VOL_SUB, s->trims[3]);
-    nvs_set_u8(h, K_BRIGHTNESS, s->brightness);
-    nvs_set_u8(h, K_OP_MODE, s->mode);
-    nvs_set_u8(h, K_SOUND_MODE, s->sound_mode);
-    nvs_set_u8(h, K_STATION, s->station);
-    nvs_set_u8(h, K_POWER, s->powered ? 1 : 0);
-    nvs_set_str(h, K_BT_NAME, s->bt_name);
-    if (s->have_peer) {
-        nvs_set_blob(h, K_PEER_BDA, s->peer_bda, sizeof(s->peer_bda));
-    } else {
-        nvs_erase_key(h, K_PEER_BDA);
+    unsigned written = 0;
+    if (vol_bt) {
+        nvs_set_i32(h, K_VOL_MASTER, s->vol_bt);
+        written++;
+    }
+    if (vol_aux) {
+        nvs_set_i32(h, K_VOL_MASTER_AUX, s->vol_aux);
+        written++;
+    }
+    if (vol_radio) {
+        nvs_set_i32(h, K_VOL_RADIO, s->vol_radio);
+        written++;
+    }
+    if (vol_airplay) {
+        nvs_set_i32(h, K_VOL_AIRPLAY, s->vol_airplay);
+        written++;
+    }
+    static const char *const k_trim_keys[4] = {
+        K_VOL_FRONT, K_VOL_SURR, K_VOL_CENTER, K_VOL_SUB,
+    };
+    for (int i = 0; i < 4; i++) {
+        if (trim[i]) {
+            nvs_set_i32(h, k_trim_keys[i], s->trims[i]);
+            written++;
+        }
+    }
+    if (brightness) {
+        nvs_set_u8(h, K_BRIGHTNESS, s->brightness);
+        written++;
+    }
+    if (mode) {
+        nvs_set_u8(h, K_OP_MODE, s->mode);
+        written++;
+    }
+    if (sound_mode) {
+        nvs_set_u8(h, K_SOUND_MODE, s->sound_mode);
+        written++;
+    }
+    if (station) {
+        nvs_set_u8(h, K_STATION, s->station);
+        written++;
+    }
+    if (power) {
+        nvs_set_u8(h, K_POWER, s->powered ? 1 : 0);
+        written++;
+    }
+    if (bt_name) {
+        nvs_set_str(h, K_BT_NAME, s->bt_name);
+        written++;
+    }
+    if (peer) {
+        if (s->have_peer) {
+            nvs_set_blob(h, K_PEER_BDA, s->peer_bda, sizeof(s->peer_bda));
+        } else {
+            nvs_erase_key(h, K_PEER_BDA);
+        }
+        written++;
     }
 
     esp_err_t err = nvs_commit(h);
@@ -239,7 +300,7 @@ esp_err_t settings_save_if_changed(const brava_settings_t *s)
 
     s_saved = *s;
     s_saved_valid = true;
-    ESP_LOGI(TAG, "settings saved");
+    ESP_LOGI(TAG, "settings saved (%u key%s)", written, written == 1 ? "" : "s");
     return ESP_OK;
 }
 
