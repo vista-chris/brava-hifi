@@ -881,7 +881,11 @@ static void attempt_connect(void)
     }
 
     char location[192] = {0};
-    const char *url = k_stations[s_station].url;
+    /* s_station only ever comes from station_wrap(), but clamping keeps a table
+     * that shrinks (or a future caller of radio_play()) from turning this into a
+     * read past the end of k_stations. */
+    uint8_t index = s_station < radio_station_count() ? s_station : 0;
+    const char *url = k_stations[index].url;
     int rc = stream_open(url, location, sizeof(location));
 
     for (int hop = 0; rc == 1 && hop < MAX_REDIRECTS; hop++) {
@@ -975,7 +979,7 @@ static void stream_once(void)
     /* A 200 with no decodable audio is a dead mount, not a working stream. */
     if (!s_decoded_any && (now_ms() - s_open_ms) >= 6000) {
         ESP_LOGW(TAG, "no audio within 6 s of open - dropping %s",
-                 k_stations[s_station].code);
+                 radio_station_code(s_station));
         stream_close();
         s_fails++;
         set_state(s_fails >= FAIL_LIMIT ? RADIO_NO_STATION : RADIO_CONNECTING);
