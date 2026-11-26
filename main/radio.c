@@ -834,7 +834,10 @@ static bool wait_with_commands(uint32_t ms)
 {
     radio_cmd_t cmd;
     uint32_t deadline = now_ms() + ms;
-    while (now_ms() < deadline) {
+    /* Signed difference, not "now < deadline": now_ms() wraps every ~49 days and
+     * the plain comparison then holds for the whole first half of the new
+     * epoch - a 5 s retry wait would become a 24-day one. */
+    while ((int32_t)(now_ms() - deadline) < 0) {
         if (xQueueReceive(s_queue, &cmd, pdMS_TO_TICKS(20)) == pdPASS) {
             xQueueSendToFront(s_queue, &cmd, 0);
             return false;
@@ -1108,7 +1111,9 @@ static void radio_task(void *arg)
             stream_once();
             break;
         case RADIO_NO_WIFI:
-            if (now_ms() >= s_retry_at) {
+            /* Signed difference for the same wrap reason as wait_with_commands:
+             * a plain "now >= s_retry_at" stalls for half the 49-day epoch. */
+            if ((int32_t)(now_ms() - s_retry_at) >= 0) {
                 set_state(RADIO_CONNECTING);
             } else {
                 vTaskDelay(pdMS_TO_TICKS(200));
