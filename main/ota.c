@@ -5,6 +5,7 @@
 
 #include "ota.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 #include "esp_http_server.h"
@@ -19,8 +20,9 @@ static const char *TAG = "ota";
 #define OTA_CHUNK_BYTES 4096
 
 static httpd_handle_t s_server = NULL;
-static volatile bool s_in_progress = false;
-static volatile bool s_applied = false;
+/* Written by the httpd task, polled by the main loop (ota_in_progress()). */
+static atomic_bool s_in_progress = false;
+static atomic_bool s_applied = false;
 static char s_status[64] = "idle";
 
 static esp_err_t handle_root(httpd_req_t *req)
@@ -61,7 +63,7 @@ static esp_err_t handle_update(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    s_in_progress = true;
+    atomic_store(&s_in_progress, true);
 
     static uint8_t chunk[OTA_CHUNK_BYTES];
     uint32_t written = 0;
@@ -76,7 +78,7 @@ static esp_err_t handle_update(httpd_req_t *req)
             }
             ESP_LOGE(TAG, "receive failed (%d) after %u bytes", received, (unsigned)written);
             esp_ota_abort(handle);
-            s_in_progress = false;
+            atomic_store(&s_in_progress, false);
             snprintf(s_status, sizeof(s_status), "receive failed");
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "receive failed");
             return ESP_FAIL;
@@ -86,7 +88,7 @@ static esp_err_t handle_update(httpd_req_t *req)
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_write: %s", esp_err_to_name(err));
             esp_ota_abort(handle);
-            s_in_progress = false;
+            atomic_store(&s_in_progress, false);
             snprintf(s_status, sizeof(s_status), "write failed: %s", esp_err_to_name(err));
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "write failed");
             return ESP_FAIL;
@@ -99,7 +101,7 @@ static esp_err_t handle_update(httpd_req_t *req)
     if (err != ESP_OK) {
         /* The most common cause is a truncated or wrong-target image. */
         ESP_LOGE(TAG, "esp_ota_end: %s", esp_err_to_name(err));
-        s_in_progress = false;
+        atomic_store(&s_in_progress, false);
         snprintf(s_status, sizeof(s_status), "image rejected: %s", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "image rejected");
         return ESP_FAIL;
@@ -107,15 +109,15 @@ static esp_err_t handle_update(httpd_req_t *req)
 
     err = esp_ota_set_boot_partition(target);
     if (err != ESP_OK) {
-        s_in_progress = false;
+        atomic_store(&s_in_progress, false);
         snprintf(s_status, sizeof(s_status), "boot partition: %s", esp_err_to_name(err));
         ESP_LOGE(TAG, "set boot partition: %s", esp_err_to_name(err));
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "set boot failed");
         return ESP_FAIL;
     }
 
-    s_in_progress = false;
-    s_applied = true;
+    atomic_store(&s_in_progress, false);
+    atomic_store(&s_applied, true);
     snprintf(s_status, sizeof(s_status), "applied %u bytes - rebooting", (unsigned)written);
     ESP_LOGI(TAG, "image applied (%u bytes) - rebooting", (unsigned)written);
 
@@ -171,13 +173,13 @@ void ota_stop(void)
         return;
     }
     /* A transfer owns the flash: stopping mid-write would corrupt the image. */
-    if (s_in_progress) {
+    if (atomic_load(&s_in_progress)) {
         ESP_LOGW(TAG, "transfer in progress - refusing to stop");
         return;
     }
     httpd_stop(s_server);
     s_server = NULL;
-    if (!s_applied) {
+    if (!atomic_load(&s_applied)) {
         snprintf(s_status, sizeof(s_status), "stopped");
     }
     ESP_LOGI(TAG, "update server stopped");
@@ -185,7 +187,7 @@ void ota_stop(void)
 
 bool ota_in_progress(void)
 {
-    return s_in_progress;
+    return atomic_load(&s_in_progress);
 }
 
 const char *ota_status(void)

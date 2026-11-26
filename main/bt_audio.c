@@ -17,6 +17,7 @@
 #include "bt_audio.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -56,7 +57,9 @@ static bool s_have_peer = false;
 static uint32_t s_pending_rate = 0;
 
 /* Radio mode owns the I2S channel; a still-connected phone must not interleave. */
-static volatile bool s_output_enabled = true;
+/* Read in the A2DP data callback, written by the main loop when the source
+ * changes: atomic so the gate cannot be sampled half-updated. */
+static atomic_bool s_output_enabled = true;
 
 /* --- helpers ---------------------------------------------------------------- */
 
@@ -99,7 +102,7 @@ static uint32_t sbc_rate_hz(const esp_a2d_mcc_t *mcc)
  */
 static void a2d_data_cb(const uint8_t *data, uint32_t len)
 {
-    if (!s_output_enabled) {
+    if (!atomic_load(&s_output_enabled)) {
         return;
     }
 
@@ -490,7 +493,7 @@ const char *bt_audio_codec_name(void)
 
 void bt_audio_set_output_enabled(bool enabled)
 {
-    s_output_enabled = enabled;
+    atomic_store(&s_output_enabled, enabled);
     ESP_LOGI(TAG, "PCM output %s", enabled ? "enabled" : "disabled (another source owns I2S)");
 }
 

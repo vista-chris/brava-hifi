@@ -16,6 +16,7 @@
  */
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -104,9 +105,11 @@ static uint32_t s_last_ir_ms = 0;
 static uint32_t s_bt_session_ms = 0;   /* when this BT-mode session began */
 
 /* Display-sleep activity flags. Set from whichever task saw the event (IR task,
- * Bluetooth task, radio task) and consumed by the main loop, which owns the UI. */
-static volatile bool s_ir_activity = false;
-static volatile bool s_title_activity = false;
+ * Bluetooth task, radio task) and consumed by the main loop, which owns the UI.
+ * atomic_bool, not volatile bool: these are set and cleared from different tasks
+ * and the main loop uses them as flag-and-clear tokens. */
+static atomic_bool s_ir_activity = false;
+static atomic_bool s_title_activity = false;
 
 /* Display sleep state (the rules live with display_sleep_tick). */
 static bool s_display_sleep = false;
@@ -120,14 +123,14 @@ static bool s_settings_dirty = false;
 
 /* Bluetooth session state. */
 static bool s_bt_connected = false;
-static volatile bool s_bt_state_dirty = false;
+static atomic_bool s_bt_state_dirty = false;
 static uint8_t s_bt_peer[6];
 static bool s_bt_ever = false;
 static uint32_t s_bt_disconnected_at = 0;
 static uint32_t s_bt_paused_at = 0;
 static uint32_t s_bt_next_retry = 0;
 static uint8_t s_bt_retries = 0;
-static volatile bool s_bt_title_new = false;
+static atomic_bool s_bt_title_new = false;
 static char s_bt_title[80];
 /* s_bt_title[] is written by the Bluetooth task (AVRCP metadata) and read by the
  * main loop. strncpy() copying a few dozen bytes is not atomic, so a repaint
@@ -730,7 +733,7 @@ static void set_power(bool on)
 #define BT_NAME_WAIT_MS     800
 #define BT_NAME_TIMEOUT_MS  5000
 
-static volatile bool s_bt_name_new = false;
+static atomic_bool s_bt_name_new = false;
 static char s_bt_name_live[40];   /* written by the BT task */
 static char s_bt_peer_name[40];   /* owned by the main task */
 /* Same hand-off as s_bt_title: the Bluetooth task writes the live name, the main
@@ -751,7 +754,7 @@ static void on_peer_name(const char *name)
         portENTER_CRITICAL(&s_bt_name_lock);
         s_bt_name_live[0] = '\0';
         portEXIT_CRITICAL(&s_bt_name_lock);
-        s_bt_name_new = true;
+        atomic_store(&s_bt_name_new, true);
         return;
     }
     if (name[0] == '\0') {
@@ -761,7 +764,7 @@ static void on_peer_name(const char *name)
     strncpy(s_bt_name_live, name, sizeof(s_bt_name_live) - 1);
     s_bt_name_live[sizeof(s_bt_name_live) - 1] = '\0';
     portEXIT_CRITICAL(&s_bt_name_lock);
-    s_bt_name_new = true;
+    atomic_store(&s_bt_name_new, true);
 }
 
 static void bt_show_codec(void)
@@ -782,8 +785,7 @@ static void bt_banner_tick(void)
         return;
     }
 
-    if (s_bt_name_new) {
-        s_bt_name_new = false;
+    if (atomic_exchange(&s_bt_name_new, false)) {
         portENTER_CRITICAL(&s_bt_name_lock);
         strncpy(s_bt_peer_name, s_bt_name_live, sizeof(s_bt_peer_name) - 1);
         portEXIT_CRITICAL(&s_bt_name_lock);
@@ -933,7 +935,7 @@ static void metadata_schedule(const char *title)
     s_meta_pending_at = now_ms();
     /* A fresh title is activity: it may wake a sleeping panel (rate-limited for
      * radio, whose stations can change titles faster than anyone can read). */
-    s_title_activity = true;
+    atomic_store(&s_title_activity, true);
 }
 
 static void metadata_tick(void)
@@ -1414,7 +1416,7 @@ static void on_ir(uint8_t address, uint8_t command, bool repeat)
 
     /* Any key wakes a sleeping panel; the main loop does the actual wake, since
      * this callback runs on the IR task. */
-    s_ir_activity = true;
+    atomic_store(&s_ir_activity, true);
 
     uint32_t now = now_ms();
     if (now - s_last_ir_ms < IR_DEBOUNCE_MS) {
@@ -1629,7 +1631,7 @@ static void on_bt_conn(bool connected, const uint8_t bda[6])
     if (connected && bda != NULL) {
         memcpy(s_bt_peer, bda, sizeof(s_bt_peer));
     }
-    s_bt_state_dirty = true;
+    atomic_store(&s_bt_state_dirty, true);
 }
 
 static void on_bt_rate(uint32_t rate)
@@ -1646,7 +1648,7 @@ static void on_bt_title(const char *title)
     strncpy(s_bt_title, title, sizeof(s_bt_title) - 1);
     s_bt_title[sizeof(s_bt_title) - 1] = '\0';
     portEXIT_CRITICAL(&s_bt_title_lock);
-    s_bt_title_new = true;
+    atomic_store(&s_bt_title_new, true);
 }
 
 /* --- Bluetooth housekeeping ------------------------------------------------ */
@@ -1662,8 +1664,7 @@ static void bt_state_tick(void)
 
     uint32_t now = now_ms();
 
-    if (s_bt_state_dirty) {
-        s_bt_state_dirty = false;
+    if (atomic_exchange(&s_bt_state_dirty, false)) {
         /* Connecting or dropping is activity: wake the panel so the banner or
          * the blinking BT label is actually visible. */
         panel_activity();
@@ -1787,13 +1788,11 @@ static void display_sleep_tick(void)
 {
     uint32_t now = now_ms();
 
-    if (s_ir_activity) {
-        s_ir_activity = false;
+    if (atomic_exchange(&s_ir_activity, false)) {
         panel_activity();
     }
 
-    if (s_title_activity) {
-        s_title_activity = false;
+    if (atomic_exchange(&s_title_activity, false)) {
         if (!s_display_sleep) {
             s_activity_ms = now;
         } else if (s_cfg.mode != BRAVA_MODE_RADIO || s_title_wake_ms == 0 ||
@@ -1984,8 +1983,7 @@ void app_main(void)
         source_mute_tick();
         volume_ramp_tick();
 
-        if (s_bt_title_new) {
-            s_bt_title_new = false;
+        if (atomic_exchange(&s_bt_title_new, false)) {
             if (s_cfg.mode == BRAVA_MODE_BLUETOOTH && s_cfg.powered) {
                 /* Copy under the lock: metadata_schedule() only reads the text,
                  * but the Bluetooth task may be writing the next title. */

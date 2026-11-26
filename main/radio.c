@@ -20,6 +20,7 @@
 #include "radio.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -73,7 +74,7 @@ static TaskHandle_t s_task = NULL;
 static volatile radio_state_t s_state = RADIO_IDLE;
 static volatile uint8_t s_station = 0;
 static volatile uint32_t s_rate = 0;
-static volatile bool s_sbr = false;
+static atomic_bool s_sbr = false;
 
 static uint8_t s_fails = 0;
 static uint32_t s_retry_at = 0;
@@ -81,7 +82,7 @@ static uint32_t s_retry_at = 0;
 /* Cleared synchronously by radio_stop(). The task can be mid-recv when the user
  * leaves radio mode and Wi-Fi is torn down; without this it would treat the
  * resulting error as a transient failure and reconnect a stream nobody wants. */
-static volatile bool s_enabled = false;
+static atomic_bool s_enabled = false;
 
 static uint8_t *s_buf = NULL;      /* PSRAM: ADTS window (metadata stripped) */
 static uint8_t *s_raw = NULL;      /* PSRAM: what came off the socket */
@@ -678,7 +679,7 @@ static void emit_samples(const int16_t *pcm, size_t samples, uint8_t channels, u
 
 static void emit_aac_pcm(void)
 {
-    s_sbr = aac_dec_sbr(s_dec);
+    atomic_store(&s_sbr, aac_dec_sbr(s_dec));
     emit_samples(aac_dec_pcm(s_dec), aac_dec_pcm_samples(s_dec),
                  aac_dec_channels(s_dec), aac_dec_rate(s_dec));
 }
@@ -826,7 +827,7 @@ static void decode_buffered(void)
                 return;
             }
         }
-        s_sbr = false;
+        atomic_store(&s_sbr, false);
         decode_mp3_frames();
     } else {
         decode_aac_frames();
@@ -864,7 +865,7 @@ static bool wait_with_commands(uint32_t ms)
 
 static void attempt_connect(void)
 {
-    if (!s_enabled) {
+    if (!atomic_load(&s_enabled)) {
         stream_close();
         set_state(RADIO_IDLE);
         return;
@@ -929,7 +930,7 @@ static void attempt_connect(void)
      * turns network jitter into nothing instead of audible cuts. */
     uint32_t pre_deadline = now_ms() + 3000;
     while (s_have < PREBUFFER_BYTES && (int32_t)(now_ms() - pre_deadline) < 0) {
-        if (!s_enabled) {
+        if (!atomic_load(&s_enabled)) {
             stream_close();
             set_state(RADIO_IDLE);
             return;
@@ -984,7 +985,7 @@ static bool park_if_wifi_lost(void)
 
 static void stream_once(void)
 {
-    if (!s_enabled) {
+    if (!atomic_load(&s_enabled)) {
         stream_close();
         set_state(RADIO_IDLE);
         return;
@@ -1217,7 +1218,7 @@ esp_err_t radio_init(void)
 
 void radio_play(uint8_t index)
 {
-    s_enabled = true;
+    atomic_store(&s_enabled, true);
     radio_cmd_t cmd = {.kind = CMD_PLAY, .arg = index};
     if (s_queue != NULL) {
         xQueueSend(s_queue, &cmd, pdMS_TO_TICKS(100));
@@ -1227,7 +1228,7 @@ void radio_play(uint8_t index)
 void radio_stop(void)
 {
     /* Synchronous: the task must stop reconnecting even before it runs again. */
-    s_enabled = false;
+    atomic_store(&s_enabled, false);
     radio_cmd_t cmd = {.kind = CMD_STOP, .arg = 0};
     if (s_queue != NULL) {
         xQueueSend(s_queue, &cmd, pdMS_TO_TICKS(100));
@@ -1282,7 +1283,7 @@ uint32_t radio_rate(void)
 
 bool radio_sbr(void)
 {
-    return s_sbr;
+    return atomic_load(&s_sbr);
 }
 
 const char *radio_title(void)
