@@ -826,7 +826,9 @@ static void set_state(radio_state_t state)
 {
     if (s_state != state) {
         s_state = state;
-        ESP_LOGI(TAG, "state -> %d (%s)", (int)state, k_stations[s_station].code);
+        /* radio_station_code() is bounds-checked; indexing k_stations here read
+         * past the table whenever s_station was stale or out of range. */
+        ESP_LOGI(TAG, "state -> %d (%s)", (int)state, radio_station_code(s_station));
     }
 }
 
