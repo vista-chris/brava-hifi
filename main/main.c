@@ -674,12 +674,38 @@ static void channel_tick(void)
 
 /* --- power ----------------------------------------------------------------- */
 
+/* Sleep timer. Long-press POWER to cycle OFF -> 30 -> 60 -> 90 min -> OFF; the
+ * panel answers "SLno" / "SL30" / "SL60" / "SL90". Deliberately not persisted:
+ * a reboot or any power transition clears it, so a unit that was switched off
+ * overnight cannot wake up with a timer the user has forgotten about. */
+#define SLEEP_STEP_MIN       30
+#define SLEEP_STEPS          3          /* 30, 60, 90 */
+#define SLEEP_NOTICE_MS      1500
+
+/* A POWER press is a tap (toggle power) or a hold (sleep timer). NEC repeats
+ * start about 110 ms in and continue while the key is down, so "no frame for
+ * this long" is the release the protocol does not tell us about. */
+#define POWER_KEY_IDLE_MS    400
+#define POWER_LONG_PRESS_MS  2000
+
+static uint8_t s_sleep_index = 0;   /* 0 = off, 1 = 30, 2 = 60, 3 = 90 min */
+static uint32_t s_sleep_at = 0;     /* deadline, 0 = no timer */
+
+static bool s_power_key_down = false;
+static bool s_power_key_long_fired = false;
+static uint32_t s_power_key_press_ms = 0;
+static uint32_t s_power_key_last_ms = 0;
+
 static void set_power(bool on)
 {
     s_cfg.powered = on;
     s_mode_intro_stage = 0;   /* a power transition owns the panel, not an intro */
     volume_ramp_disarm();
     mark_dirty();
+
+    /* The timer belongs to one listening session. */
+    s_sleep_at = 0;
+    s_sleep_index = 0;
 
     if (on) {
         /* Bring the source up before releasing the amplifier. The master stays
@@ -730,6 +756,70 @@ static void set_power(bool on)
         update_base();
         ui_scroll("BYE", SCROLL_FAST_MS);
         ESP_LOGI(TAG, "powered off");
+    }
+}
+
+/** OFF -> 30 -> 60 -> 90 min -> OFF, announced on the panel. */
+static void sleep_timer_cycle(void)
+{
+    s_sleep_index = (uint8_t)((s_sleep_index + 1) % (SLEEP_STEPS + 1));
+
+    if (s_sleep_index == 0) {
+        s_sleep_at = 0;
+        ui_cancel();
+        ui_transient("SLno", SLEEP_NOTICE_MS);
+        ESP_LOGI(TAG, "sleep timer off");
+        return;
+    }
+
+    uint32_t minutes = (uint32_t)s_sleep_index * SLEEP_STEP_MIN;
+    s_sleep_at = now_ms() + minutes * 60u * 1000u;
+
+    char text[8];
+    snprintf(text, sizeof(text), "SL%" PRIu32, minutes);
+    ui_cancel();
+    ui_transient(text, SLEEP_NOTICE_MS);
+    ESP_LOGI(TAG, "sleep timer %" PRIu32 " min", minutes);
+}
+
+/**
+ * Resolve a POWER key press once it is over. A press longer than
+ * POWER_LONG_PRESS_MS cycles the sleep timer as soon as the threshold is
+ * reached (the key is still down); anything shorter toggles power once the
+ * repeats stop, which is the only "release" a NEC remote offers.
+ */
+static void power_key_tick(void)
+{
+    if (!s_power_key_down) {
+        return;
+    }
+
+    uint32_t now = now_ms();
+    uint32_t held = now - s_power_key_press_ms;
+    bool still_down = (now - s_power_key_last_ms) < POWER_KEY_IDLE_MS;
+
+    if (still_down) {
+        if (!s_power_key_long_fired && held >= POWER_LONG_PRESS_MS) {
+            s_power_key_long_fired = true;
+            sleep_timer_cycle();
+        }
+        return;
+    }
+
+    s_power_key_down = false;
+    if (!s_power_key_long_fired) {
+        set_power(!s_cfg.powered);
+    }
+}
+
+/** Called once per main-loop pass: the timer must not run in standby. */
+static void sleep_timer_tick(void)
+{
+    if (s_sleep_at != 0 && s_cfg.powered && (int32_t)(now_ms() - s_sleep_at) >= 0) {
+        ESP_LOGI(TAG, "sleep timer expired - powering off");
+        s_sleep_at = 0;
+        s_sleep_index = 0;
+        set_power(false);
     }
 }
 
@@ -1440,8 +1530,18 @@ static void on_ir(uint8_t address, uint8_t command, bool repeat)
 
     switch (command) {
     case IR_CMD_POWER:
-        if (!repeat) {
-            set_power(!s_cfg.powered);
+        /* Not acted on here: a tap toggles power, a hold (>2 s) cycles the sleep
+         * timer, and only the main loop can tell the two apart (see
+         * power_key_tick()). Each frame just keeps the press alive. */
+        if (repeat) {
+            if (s_power_key_down) {
+                s_power_key_last_ms = now;
+            }
+        } else {
+            s_power_key_down = true;
+            s_power_key_long_fired = false;
+            s_power_key_press_ms = now;
+            s_power_key_last_ms = now;
         }
         break;
 
@@ -1940,6 +2040,11 @@ void app_main(void)
          * same value. Incrementing at the bottom made the DSP-recovery check see
          * tick N and the heartbeat see N+1, so they never fired together. */
         ticks++;
+
+        /* Power key resolution and the sleep timer run before the panel ticks:
+         * a power transition resets what the panel is allowed to paint. */
+        power_key_tick();
+        sleep_timer_tick();
 
         /* Panel: animations first, then the sleep decision (so a waking title is
          * honoured before the metadata tick can drop it), then the state that
