@@ -1929,6 +1929,10 @@ void app_main(void)
         vTaskDelay(pdMS_TO_TICKS(100));
         esp_task_wdt_reset();
         uint32_t now = now_ms();
+        /* One increment here, at the top: both 100-tick jobs below then read the
+         * same value. Incrementing at the bottom made the DSP-recovery check see
+         * tick N and the heartbeat see N+1, so they never fired together. */
+        ticks++;
 
         /* Panel: animations first, then the sleep decision (so a waking title is
          * honoured before the metadata tick can drop it), then the state that
@@ -2007,7 +2011,7 @@ void app_main(void)
             }
         }
 
-        if (++ticks % 100 == 0) {
+        if (ticks % 100 == 0) {
             /* Snapshot the Bluetooth title: the log must not read a string the
              * Bluetooth task is halfway through replacing. */
             char bt_title_log[sizeof(s_bt_title)];
