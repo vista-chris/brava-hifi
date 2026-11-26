@@ -147,6 +147,20 @@ static uint8_t station_wrap(int index)
 
 /* --- stream plumbing ------------------------------------------------------- */
 
+/* I2S re-clock detector used by emit_samples(): the same rate has to be
+ * reported twice in a row before the clock moves. These are file-scope only so
+ * stream_close() can clear them; as function-local statics they survived a
+ * station or codec change, so the next stream's first frames were compared
+ * against the previous stream's rate and the re-clock was delayed. */
+static uint32_t s_candidate_rate = 0;
+static uint8_t s_candidate_hits = 0;
+
+static void reset_rate_detect(void)
+{
+    s_candidate_rate = 0;
+    s_candidate_hits = 0;
+}
+
 static void stream_close(void)
 {
     if (s_sock >= 0) {
@@ -154,12 +168,14 @@ static void stream_close(void)
         s_sock = -1;
     }
     s_have = 0;
-    /* Start the next stream with a clean ICY state. */
+    /* Start the next stream with a clean ICY state and a clean re-clock
+     * detector, so the new stream's rate is decided on its own frames. */
     s_metaint = 0;
     s_to_meta = 0;
     s_in_meta = false;
     s_meta_len = 0;
     s_meta_pos = 0;
+    reset_rate_detect();
 }
 
 /**
@@ -625,19 +641,16 @@ static void emit_samples(const int16_t *pcm, size_t samples, uint8_t channels, u
         /* HE-AAC can report the core rate (22.05 kHz) for the first frames before
          * SBR locks, which would re-clock I2S twice at stream start. Only move the
          * clock once the same rate has been reported twice in a row. */
-        static uint32_t candidate_rate = 0;
-        static uint8_t candidate_hits = 0;
-
-        if (rate == candidate_rate) {
-            if (candidate_hits < 3) {
-                candidate_hits++;
+        if (rate == s_candidate_rate) {
+            if (s_candidate_hits < 3) {
+                s_candidate_hits++;
             }
         } else {
-            candidate_rate = rate;
-            candidate_hits = 1;
+            s_candidate_rate = rate;
+            s_candidate_hits = 1;
         }
 
-        if (candidate_hits >= 2 && rate != audio_i2s_get_rate()) {
+        if (s_candidate_hits >= 2 && rate != audio_i2s_get_rate()) {
             ESP_LOGI(TAG, "re-clock I2S %" PRIu32 " -> %" PRIu32 " Hz",
                      audio_i2s_get_rate(), rate);
             audio_i2s_set_rate(rate);
