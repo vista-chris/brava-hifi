@@ -5,12 +5,14 @@
 
 #include "wifi.h"
 
+#include <inttypes.h>
 #include <string.h>
 
 #include "esp_event.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -24,6 +26,79 @@ static bool s_connecting = false;
 static char s_ip[16] = "0.0.0.0";
 static esp_netif_t *s_netif = NULL;
 
+/* Reconnect backoff, 2 s -> 5 s -> 10 s -> 30 s (capped).
+ *
+ * The radio task used to be the only thing that retried a dropped link, and only
+ * while it was streaming: AirPlay and UPDATE mode had no reconnect logic at all,
+ * so one disconnect left those modes offline until the unit was power-cycled.
+ * The driver's own retry is not enough either - esp_wifi_connect() gives up after
+ * a while when the AP is gone. */
+static const uint32_t k_retry_delay_ms[] = {2000, 5000, 10000, 30000};
+static esp_timer_handle_t s_retry_timer = NULL;
+static uint8_t s_retry_step = 0;
+
+static void on_retry_timer(void *arg)
+{
+    (void)arg;
+
+    if (!s_started || s_connected) {
+        return;
+    }
+    s_connecting = true;
+    esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        s_connecting = false;
+        ESP_LOGW(TAG, "reconnect failed: %s", esp_err_to_name(err));
+    }
+}
+
+/** Arm the next attempt, one backoff step further along. */
+static void schedule_reconnect(void)
+{
+    if (!s_started) {
+        return;
+    }
+
+    if (s_retry_timer == NULL) {
+        const esp_timer_create_args_t args = {
+            .callback = on_retry_timer,
+            .arg = NULL,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "wifi_retry",
+        };
+        esp_err_t err = esp_timer_create(&args, &s_retry_timer);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "reconnect timer: %s", esp_err_to_name(err));
+            s_retry_timer = NULL;
+            /* Without a timer, reconnect at once rather than never. */
+            s_connecting = true;
+            esp_wifi_connect();
+            return;
+        }
+    }
+
+    if (esp_timer_is_active(s_retry_timer)) {
+        esp_timer_stop(s_retry_timer);
+    }
+
+    uint32_t delay = k_retry_delay_ms[s_retry_step];
+    if (s_retry_step < (uint8_t)(sizeof(k_retry_delay_ms) / sizeof(k_retry_delay_ms[0]) - 1)) {
+        s_retry_step++;
+    }
+
+    /* Keep s_connecting set while the retry is queued: wifi_start() only kicks
+     * the driver when neither flag is set, and it is called on every radio
+     * attempt - without this the backoff would be skipped. */
+    s_connecting = true;
+    esp_err_t err = esp_timer_start_once(s_retry_timer, (uint64_t)delay * 1000);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "cannot arm reconnect: %s", esp_err_to_name(err));
+        s_connecting = false;
+        return;
+    }
+    ESP_LOGW(TAG, "reconnecting in %" PRIu32 " ms", delay);
+}
+
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
@@ -36,16 +111,27 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         if (s_connected) {
             ESP_LOGW(TAG, "disconnected");
         }
+        bool was_connecting = s_connecting;
         s_connected = false;
         s_connecting = false;
         snprintf(s_ip, sizeof(s_ip), "0.0.0.0");
-        /* The radio task retries on its own timer (15 s, like the sketch's noFi
-         * retry) so a missing AP does not spin the driver. */
+        /* A failed association attempt also lands here; back off either way so a
+         * missing AP does not turn into a connect/retry spin. */
+        if (s_started) {
+            if (!was_connecting) {
+                s_retry_step = 0;   /* lost a working link: start the ladder over */
+            }
+            schedule_reconnect();
+        }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *evt = (ip_event_got_ip_t *)data;
         snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&evt->ip_info.ip));
         s_connected = true;
         s_connecting = false;
+        s_retry_step = 0;
+        if (s_retry_timer != NULL && esp_timer_is_active(s_retry_timer)) {
+            esp_timer_stop(s_retry_timer);
+        }
         ESP_LOGI(TAG, "got address %s", s_ip);
     }
 }
@@ -94,6 +180,8 @@ esp_err_t wifi_start(void)
     }
 
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi_start");
+    /* A fresh start begins the reconnect ladder at its first step. */
+    s_retry_step = 0;
     s_started = true;
     return ESP_OK;
 }
@@ -103,10 +191,16 @@ void wifi_stop(void)
     if (!s_started) {
         return;
     }
+    /* Clear this first: esp_wifi_disconnect() below raises STA_DISCONNECTED, and
+     * the handler only re-arms when the interface is meant to be up. */
+    s_started = false;
+    if (s_retry_timer != NULL && esp_timer_is_active(s_retry_timer)) {
+        esp_timer_stop(s_retry_timer);
+    }
     esp_wifi_disconnect();
     esp_wifi_stop();
-    s_started = false;
     s_connected = false;
+    s_connecting = false;
     snprintf(s_ip, sizeof(s_ip), "0.0.0.0");
 }
 
