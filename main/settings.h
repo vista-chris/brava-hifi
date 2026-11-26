@@ -16,7 +16,10 @@
 #define BRAVA_MAX_VOLUME   60
 #define BRAVA_NUM_SOUND_MODES 7
 #define BRAVA_BT_NAME_MAX  24
-#define BRAVA_NUM_STATIONS 25   /* the code's table, not the 28 rows the README lists */
+/* The station count is not a settings constant: the table lives with the radio
+ * (radio_stations.c) and radio_station_count() is the single source of truth.
+ * Keeping a second number here is what silently dropped stations 25..41 on
+ * reboot, because this file's clamp was the smaller of the two. */
 
 /* Stored values must keep the sketch's meaning: BT=0, AUX=1, RADIO=2.
  * AIRPLAY=3 is new; UPDATE=4 is transient and never persisted. */

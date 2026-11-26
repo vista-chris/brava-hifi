@@ -13,6 +13,8 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 
+#include "radio.h"
+
 static const char *TAG = "settings";
 
 #define NS_NAME          "hifi_audio"
@@ -145,7 +147,9 @@ esp_err_t settings_init(brava_settings_t *out)
     if (nvs_get_u8(h, K_SOUND_MODE, &u8) == ESP_OK && u8 < BRAVA_NUM_SOUND_MODES) {
         out->sound_mode = u8;
     }
-    if (nvs_get_u8(h, K_STATION, &u8) == ESP_OK && u8 < BRAVA_NUM_STATIONS) {
+    /* Clamp against the table the radio actually ships, not a second copy of
+     * the number: the two disagreed (25 vs 42) and the smaller one won. */
+    if (nvs_get_u8(h, K_STATION, &u8) == ESP_OK && u8 < radio_station_count()) {
         out->station = u8;
     }
     if (nvs_get_u8(h, K_POWER, &u8) == ESP_OK) {
