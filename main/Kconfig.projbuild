@@ -1,0 +1,15 @@
+menu "BRAVA HiFi"
+
+    config BRAVA_WIFI_SSID
+        string "Wi-Fi SSID for internet radio and OTA"
+        default ""
+        help
+            The Arduino build kept these in ota_config.h. In ESP-IDF they belong in
+            sdkconfig: set them here (idf.py menuconfig), or add them to a local
+            sdkconfig.defaults that is not committed.
+
+    config BRAVA_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+
+endmenu

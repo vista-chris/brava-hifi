@@ -1,0 +1,10 @@
+# ESP-IDF build output
+build/
+
+# Generated per-machine configuration (contains the Wi-Fi credentials; the
+# reproducible defaults live in sdkconfig.defaults)
+sdkconfig
+sdkconfig.old
+
+# Build/flash logs
+*.log
