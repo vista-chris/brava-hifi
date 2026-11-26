@@ -1224,7 +1224,9 @@ uint8_t radio_station(void)
 
 uint8_t radio_station_count(void)
 {
-    return (uint8_t)(sizeof(k_stations) / sizeof(k_stations[0]));
+    /* k_station_count is computed once in radio_stations.c; the array is no
+     * longer visible here, so sizeof() cannot be used from this file. */
+    return (uint8_t)k_station_count;
 }
 
 const char *radio_station_code(uint8_t index)

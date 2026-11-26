@@ -14,6 +14,7 @@ idf_component_register(
          "mp3_dec.c"
          "ota.c"
          "radio.c"
+         "radio_stations.c"
          "settings.c"
          "text.c"
          "ui.c"
