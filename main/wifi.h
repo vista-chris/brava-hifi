@@ -26,3 +26,6 @@ bool wifi_wait(uint32_t timeout_ms);
 
 /** Current IPv4 address as a string, or "0.0.0.0". */
 const char *wifi_ip(void);
+
+/** Signal strength of the associated AP in dBm, or 0 when there is no link. */
+int wifi_rssi(void);

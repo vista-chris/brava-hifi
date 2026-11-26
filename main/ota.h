@@ -8,6 +8,11 @@
  *     curl --data-binary @build/brava_s31.bin http://<unit-ip>/update
  *
  * The device verifies the image, switches the boot partition and reboots.
+ *
+ * One esp_http_server instance serves both jobs: in UPDATE mode it carries
+ * /update plus the web API; with CONFIG_BRAVA_WEB_API_STANDALONE it can also be
+ * brought up for the web API alone while the unit plays (no /update endpoint
+ * exists in that case).
  */
 #pragma once
 
@@ -26,3 +31,17 @@ bool ota_in_progress(void);
 
 /** Human-readable state, for the `info` command. */
 const char *ota_status(void);
+
+#if CONFIG_BRAVA_WEB_API_STANDALONE
+/**
+ * Bring the server up in status-only mode: the web API is registered, /update is
+ * not. Refused (ESP_ERR_INVALID_STATE) while UPDATE mode owns the server.
+ */
+esp_err_t ota_web_start(void);
+
+/** Tear the status-only server down. A no-op while UPDATE mode owns it. */
+void ota_web_stop(void);
+
+/** True while the status-only server is up (the update server does not count). */
+bool ota_web_running(void);
+#endif

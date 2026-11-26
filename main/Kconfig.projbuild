@@ -12,4 +12,33 @@ menu "BRAVA HiFi"
         string "Wi-Fi password"
         default ""
 
+    config BRAVA_WEB_API
+        bool "Web status/control API on the HTTP server"
+        default y
+        help
+            Registers /status, /stations, /volume, /source and /station (plus a
+            small control page at /) on the esp_http_server that UPDATE mode
+            starts, so the unit can be inspected and controlled over the network
+            instead of only through the remote.
+
+            The server itself is still only started by UPDATE mode: normal
+            playback opens no listening socket. Use BRAVA_WEB_API_STANDALONE
+            below to change that.
+
+            Turn this off to serve only the plain update page.
+
+    config BRAVA_WEB_API_STANDALONE
+        bool "Also serve the web API while the unit plays"
+        depends on BRAVA_WEB_API
+        default n
+        help
+            Keeps the status/control HTTP server up while the unit is powered and
+            streaming from RADIO or AIRPLAY, so it can be controlled without
+            entering UPDATE mode.
+
+            Off by default: it is a listening socket on the local network that
+            was not there before. The update endpoint (/update) is never
+            registered in this mode; UPDATE mode still restarts the server with
+            it.
+
 endmenu

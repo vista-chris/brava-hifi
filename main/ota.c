@@ -15,6 +15,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "webapi.h"
+
 static const char *TAG = "ota";
 
 #define OTA_CHUNK_BYTES 4096
@@ -23,6 +25,10 @@ static httpd_handle_t s_server = NULL;
 /* Written by the httpd task, polled by the main loop (ota_in_progress()). */
 static atomic_bool s_in_progress = false;
 static atomic_bool s_applied = false;
+/* Whether the running server carries the /update endpoint. A status-only
+ * instance (CONFIG_BRAVA_WEB_API_STANDALONE) must never expose it, and UPDATE
+ * mode must never run without it. */
+static bool s_update_uri = false;
 static char s_status[64] = "idle";
 
 static esp_err_t handle_root(httpd_req_t *req)
@@ -129,10 +135,38 @@ static esp_err_t handle_update(httpd_req_t *req)
     return ESP_OK;   /* not reached */
 }
 
-esp_err_t ota_start(void)
+static const httpd_uri_t uri_root = {
+    .uri = "/",
+    .method = HTTP_GET,
+    .handler = handle_root,
+    .user_ctx = NULL,
+};
+static const httpd_uri_t uri_update = {
+    .uri = "/update",
+    .method = HTTP_POST,
+    .handler = handle_update,
+    .user_ctx = NULL,
+};
+
+/**
+ * Start the server with the requested job set. An instance already running with
+ * the other job is replaced, which is what makes the UPDATE-mode hand-off safe
+ * when the status-only server is up.
+ */
+static esp_err_t server_start(bool with_update)
 {
     if (s_server != NULL) {
-        return ESP_OK;
+        if (s_update_uri == with_update) {
+            return ESP_OK;
+        }
+        /* The flash belongs to a transfer: never swap the handler set under it. */
+        if (atomic_load(&s_in_progress)) {
+            ESP_LOGW(TAG, "transfer in progress - not reconfiguring the server");
+            return ESP_ERR_INVALID_STATE;
+        }
+        httpd_stop(s_server);
+        s_server = NULL;
+        s_update_uri = false;
     }
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
@@ -147,24 +181,25 @@ esp_err_t ota_start(void)
         return err;
     }
 
-    static const httpd_uri_t uri_root = {
-        .uri = "/",
-        .method = HTTP_GET,
-        .handler = handle_root,
-        .user_ctx = NULL,
-    };
-    static const httpd_uri_t uri_update = {
-        .uri = "/update",
-        .method = HTTP_POST,
-        .handler = handle_update,
-        .user_ctx = NULL,
-    };
-    httpd_register_uri_handler(s_server, &uri_root);
-    httpd_register_uri_handler(s_server, &uri_update);
+    /* The web API owns "/" when it is enabled (it serves the control page);
+     * otherwise the plain update page stays. */
+    if (webapi_register(s_server) != ESP_OK) {
+        httpd_register_uri_handler(s_server, &uri_root);
+    }
+    if (with_update) {
+        httpd_register_uri_handler(s_server, &uri_update);
+    }
+    s_update_uri = with_update;
 
-    snprintf(s_status, sizeof(s_status), "listening");
-    ESP_LOGI(TAG, "update server on port 80 (POST /update)");
+    snprintf(s_status, sizeof(s_status), with_update ? "listening" : "status only");
+    ESP_LOGI(TAG, "server on port 80 (%s)", with_update ? "web API + POST /update"
+                                                        : "web API only");
     return ESP_OK;
+}
+
+esp_err_t ota_start(void)
+{
+    return server_start(true);
 }
 
 void ota_stop(void)
@@ -179,6 +214,7 @@ void ota_stop(void)
     }
     httpd_stop(s_server);
     s_server = NULL;
+    s_update_uri = false;
     if (!atomic_load(&s_applied)) {
         snprintf(s_status, sizeof(s_status), "stopped");
     }
@@ -194,3 +230,28 @@ const char *ota_status(void)
 {
     return s_status;
 }
+
+#if CONFIG_BRAVA_WEB_API_STANDALONE
+esp_err_t ota_web_start(void)
+{
+    return server_start(false);
+}
+
+void ota_web_stop(void)
+{
+    if (s_server == NULL || s_update_uri) {
+        return;   /* nothing to stop, or UPDATE mode owns the server */
+    }
+    if (atomic_load(&s_in_progress)) {
+        return;
+    }
+    httpd_stop(s_server);
+    s_server = NULL;
+    ESP_LOGI(TAG, "status server stopped");
+}
+
+bool ota_web_running(void)
+{
+    return s_server != NULL && !s_update_uri;
+}
+#endif

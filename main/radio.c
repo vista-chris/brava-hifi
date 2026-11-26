@@ -1260,12 +1260,28 @@ uint8_t radio_station_count(void)
     return (uint8_t)k_station_count;
 }
 
+const char *radio_station_name(uint8_t index)
+{
+    if (index >= radio_station_count()) {
+        return "";
+    }
+    return k_stations[index].name;
+}
+
 const char *radio_station_code(uint8_t index)
 {
     if (index >= radio_station_count()) {
         return "----";
     }
     return k_stations[index].code;
+}
+
+const char *radio_station_url(uint8_t index)
+{
+    if (index >= radio_station_count()) {
+        return "";
+    }
+    return k_stations[index].url;
 }
 
 const char *radio_station_info(uint8_t index)

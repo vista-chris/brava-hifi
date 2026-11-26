@@ -18,6 +18,7 @@ idf_component_register(
          "settings.c"
          "text.c"
          "ui.c"
+         "webapi.c"
          "wifi.c"
     INCLUDE_DIRS "."
     REQUIRES bt nvs_flash esp_driver_i2s esp_driver_i2c esp_driver_rmt

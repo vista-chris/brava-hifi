@@ -19,6 +19,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 #include "driver/gpio.h"
 #include "esp_heap_caps.h"
@@ -42,6 +43,7 @@
 #include "radio.h"
 #include "settings.h"
 #include "ui.h"
+#include "webapi.h"
 #include "wifi.h"
 
 static const char *TAG = "brava";
@@ -1497,6 +1499,167 @@ static void cli_on_info(void)
            s_update_mode ? "on" : "off", ota_status());
 }
 
+/* --- web API hooks --------------------------------------------------------- */
+
+/* Called from webapi_poll() on the main task, so everything below may touch the
+ * settings, the DSP, the panel and the source modules exactly like a key press
+ * would. The HTTP handlers themselves never call these directly. */
+
+/** API name for the current source ("RADIO", not the panel's "ARPL"). */
+static const char *web_mode_name(void)
+{
+    if (s_update_mode) {
+        return "UPDATE";
+    }
+    switch (s_cfg.mode) {
+    case BRAVA_MODE_BLUETOOTH: return "BT";
+    case BRAVA_MODE_RADIO:     return "RADIO";
+    case BRAVA_MODE_AIRPLAY:   return "AIRPLAY";
+    case BRAVA_MODE_AUX:       return "AUX";
+    default:                   return "UNKNOWN";
+    }
+}
+
+static void web_status(webapi_status_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    snprintf(out->mode, sizeof(out->mode), "%s", web_mode_name());
+    snprintf(out->station, sizeof(out->station), "%s", radio_station_code(radio_station()));
+    out->volume = *master_volume();
+    out->muted = s_muted;
+    out->powered = s_cfg.powered;
+    snprintf(out->sound_mode, sizeof(out->sound_mode), "%s",
+             dsp_sound_mode_code(s_cfg.sound_mode));
+    out->bt_connected = bt_audio_is_connected();
+    out->wifi_rssi = wifi_rssi();
+    out->uptime_s = now_ms() / 1000u;
+    out->heap = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+}
+
+/**
+ * Absolute volume set. Mirrors the volume keys: clamped, marked dirty, and it
+ * unmutes (a volume command that stays silent because of a mute the caller
+ * cannot see is worse than an unrequested unmute).
+ */
+static int web_set_volume(int step)
+{
+    if (step < BRAVA_MIN_VOLUME) {
+        step = BRAVA_MIN_VOLUME;
+    }
+    if (step > BRAVA_MAX_VOLUME) {
+        step = BRAVA_MAX_VOLUME;
+    }
+
+    uint8_t *vol = master_volume();
+    if ((uint8_t)step != *vol) {
+        *vol = (uint8_t)step;
+        mark_dirty();
+    }
+    s_muted = false;
+    apply_master_now();
+    update_base();
+    show_volume_db(*vol);
+    ESP_LOGI(TAG, "web: volume %u", *vol);
+    return *vol;
+}
+
+static int web_adjust_volume(int delta)
+{
+    return web_set_volume((int)*master_volume() + delta);
+}
+
+static int web_set_station(int index)
+{
+    if (index < 0 || index >= (int)radio_station_count()) {
+        return -1;
+    }
+    if (!s_cfg.powered || s_update_mode || s_cfg.mode != BRAVA_MODE_RADIO) {
+        return -1;
+    }
+
+    s_scan_active = false;
+    s_cfg.station = (uint8_t)index;
+    mark_dirty();
+    radio_play((uint8_t)index);
+    ui_cancel();
+    ui_transient(radio_station_code((uint8_t)index), 1200);
+    ESP_LOGI(TAG, "web: station %u (%s)", (unsigned)index,
+             radio_station_code((uint8_t)index));
+    return index;
+}
+
+/** Same sequence as the MODE key, minus the key. */
+static bool web_set_source(const char *name)
+{
+    uint8_t mode;
+    if (strcasecmp(name, "BT") == 0 || strcasecmp(name, "BLUETOOTH") == 0) {
+        mode = BRAVA_MODE_BLUETOOTH;
+    } else if (strcasecmp(name, "AUX") == 0) {
+        mode = BRAVA_MODE_AUX;
+    } else if (strcasecmp(name, "RADIO") == 0) {
+        mode = BRAVA_MODE_RADIO;
+    } else if (strcasecmp(name, "AIRPLAY") == 0) {
+        mode = BRAVA_MODE_AIRPLAY;
+    } else {
+        return false;
+    }
+
+    if (s_update_mode || !s_cfg.powered) {
+        return false;
+    }
+    if (s_cfg.mode == mode) {
+        return true;
+    }
+
+    channel_reset();
+    /* A title queued for the old source must not surface on the new one. */
+    s_meta_pending_active = false;
+    s_cfg.mode = mode;
+    mark_dirty();
+    volume_ramp_disarm();
+    s_source_ready = false;
+    dsp_set_master(0, true);
+    s_boot_stage = 0;
+    mode_intro_begin();
+    ui_scroll(mode_long_label(s_cfg.mode), SCROLL_FAST_MS);
+    apply_source_path();
+    volume_ramp_arm();
+    update_base();
+    ESP_LOGI(TAG, "web: source -> %s (vol %u)", mode_long_label(s_cfg.mode),
+             *master_volume());
+    return true;
+}
+
+#if CONFIG_BRAVA_WEB_API_STANDALONE
+/**
+ * Keep the status-only server in step with the source (Kconfig option, off by
+ * default). UPDATE mode owns the server while it runs, so this only starts one
+ * for a network source and only when no server is up.
+ */
+static void web_server_tick(void)
+{
+    bool want = s_cfg.powered && !s_update_mode && wifi_connected() &&
+                (s_cfg.mode == BRAVA_MODE_RADIO || s_cfg.mode == BRAVA_MODE_AIRPLAY);
+
+    if (want && !ota_web_running()) {
+        static uint32_t retry_at = 0;
+        if ((int32_t)(now_ms() - retry_at) < 0) {
+            return;
+        }
+        retry_at = now_ms() + 10000;   /* do not spin on a busy port */
+        if (ota_web_start() == ESP_OK) {
+            ESP_LOGI(TAG, "status API on http://%s/", wifi_ip());
+        }
+    } else if (!want && ota_web_running()) {
+        ota_web_stop();
+    }
+}
+#else
+static void web_server_tick(void)
+{
+}
+#endif
+
 /* --- IR -------------------------------------------------------------------- */
 
 static void on_ir(uint8_t address, uint8_t command, bool repeat)
@@ -2016,6 +2179,18 @@ void app_main(void)
     };
     cli_start(&hooks);
 
+    static const webapi_hooks_t web_hooks = {
+        .status = web_status,
+        .set_volume = web_set_volume,
+        .adjust_volume = web_adjust_volume,
+        .set_station = web_set_station,
+        .set_source = web_set_source,
+    };
+    esp_err_t web_err = webapi_init(&web_hooks);
+    if (web_err != ESP_OK) {
+        ESP_LOGW(TAG, "web API unavailable: %s", esp_err_to_name(web_err));
+    }
+
     esp_task_wdt_config_t wdt_cfg = {
         .timeout_ms = 10000,
         .idle_core_mask = 0,
@@ -2045,6 +2220,8 @@ void app_main(void)
          * a power transition resets what the panel is allowed to paint. */
         power_key_tick();
         sleep_timer_tick();
+        webapi_poll();
+        web_server_tick();
 
         /* Panel: animations first, then the sleep decision (so a waking title is
          * honoured before the metadata tick can drop it), then the state that
